@@ -1,0 +1,10 @@
+node_modules/
+data/
+.env
+*.log
+screens/
+.DS_Store
+royal-restaurant-deploy.zip
+preview_video.html
+.cloud-attachments/
+.freebuff/
