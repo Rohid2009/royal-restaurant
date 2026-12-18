@@ -63,6 +63,8 @@ DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-eu-central-1.pooler.su
 
 ### Тағйир додани маълумоти ресторан
 - Рақами телефон, WhatsApp, суроға, email: дар `public/index.html` ва `public/js/app.js` (`WA_NUMBER`) иваз кунед.
+- Пайвандҳои шабакаҳои иҷтимоӣ дар футер (`public/index.html`, боби `socials`) — ҳоло ба саҳифаҳои асосии Instagram/Facebook/Telegram нишон медиҳанд; онҳоро ба саҳифаҳои воқеии ресторан иваз кунед.
+- Харита: OpenStreetMap дар `public/index.html` (боби `.map`); барои иваз кардани нуқта, координатаҳои `marker` ва `bbox`-ро дар `src` иваз кунед.
 - Танзимот: файли `.env`-ро аз рӯи `.env.example` созед (ё тавассути муҳити хостинг).
 
 ## Нашр дар хостинги ройгон
@@ -79,11 +81,23 @@ DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-eu-central-1.pooler.su
 
 **2. Railway / Koyeb / Fly.io** — репозиторийро пайваст кунед ё `Dockerfile`-ро истифода баред. Ҳамин се тағйирёбанда лозим аст: `HOST=0.0.0.0`, `ADMIN_PASSWORD`, `DATABASE_URL`.
 
-**3. Домен**
-- Зердомени ройгони хостинг (`royal-restaurant.onrender.com`) — фавран, ройгон, HTTPS дорад.
-- **js.org** ва **is-a.dev** тибқи қоидаҳои худ танҳо лоиҳаҳои JavaScript/портфолиои ғайритиҷорӣ қабул мекунанд; барои сайти тиҷории ресторан рад мешаванд.
-- Ҳамингуна **eu.org** (ройгон, тасдиқ 2–4 ҳафта) метавонад барои сайти тиҷорӣ рад шавад. Домени боэътимод: `.com`/`.tj` аз регистратор (аз ~$8–15 дар сол).
-- Домени худро ба хостинг дар танзимоти **Custom Domain** пайваст кунед (HTTPS худкор фаъол мешавад).
+**3. Домен ва DNS (ройгон)**
+
+**А) Зердомени ройгони Render — фавран**
+- Ҳар сервис дар Render худкор суроғаи `https://<номи-сервис>.onrender.com` мегирад. Барои ин лоиҳа: `https://royal-restaurant.onrender.com`.
+- Ин зердомен ройгон аст, HTTPS-и худкор дорад ва ба ягон танзим ниёз надорад. Агар ном банд бошад, Render дар **Settings → Name** номро иваз мекунад (масалан `royal-restaurant-tj`).
+- Тарифи ройгон баъди 15 дақиқаи бедархост мехобад: аввалин кушодан баъд аз хоб 30–60 сония тӯл мекашад. Маълумот дар Supabase мемонад.
+
+**Б) Домени худӣ бо DNS-и ройгони Cloudflare**
+1. Домени худро харед (масалан `.tj` ё `.com` аз регистратор; аз ~$8–15 дар сол).
+2. Дар [dash.cloudflare.com](https://dash.cloudflare.com) → **Add a site** → номи доменро нависед → план **Free** → **Continue**.
+3. Cloudflare ду сервери ном медиҳад (масалан `ana.ns.cloudflare.com` ва `bob.ns.cloudflare.com`). Онҳоро дар панели регистратор (Nameservers) иваз кунед ва интизор шавед, ки Cloudflare доменро тасдиқ кунад (5 дақиқа то 24 соат).
+4. Дар Render → сервиси `royal-restaurant` → **Settings → Custom Domains → Add Custom Domain** → `www.роҳи-шумо` (масалан `www.royalrestaurant.tj`) нависед. Render сатри CNAME-ро нишон медиҳад (масалан `royal-restaurant.onrender.com`).
+5. Дар Cloudflare → **DNS → Records → Add record**: Type **CNAME**, Name `www`, Target ҳамин сатри Render, Proxy status **DNS only** (абри норанҷӣ хомӯш). Барои домени асосӣ (`royalrestaurant.tj`) CNAME-и `@` ба ҳамин target гузоред ё Domain-ро дар Render бо redirect илова кунед.
+6. Баъди 5–30 дақиқа Render сертификати HTTPS-ро худкор месозад; сайт дар `https://www.royalrestaurant.tj` ва панели идора дар `/admin` кушода мешавад.
+
+- **js.org** ва **is-a.dev** тибқи қоидаҳои худ танҳо лоиҳаҳои JavaScript/портфолиои ғайритиҷорӣ қабул мекунанд; барои сайти тиҷории ресторан рад мешаванд. **eu.org** низ барои сайти тиҷорӣ тавсия дода намешавад.
+- Домени худӣ + Cloudflare DNS (ройгон) — роҳи боэътимоди домени кӯтоҳ ва зебо.
 
 **Муҳим дар бораи база:** дар тарифи ройгони Render диск муваққатӣ аст — ҳангоми хоб рафтан (баъди 15 дақиқаи бедархост), аз нав нашр ё оғоз кардан маълумоти `data/royal.db` тоза мешавад. Аз ин рӯ `DATABASE_URL`-ро ба Supabase пайваст кунед: дар ин ҳолат фармоишҳо, ҷойгиркуниҳо, тақризҳо ва тағйироти меню дар PostgreSQL мемонанд, ҳатто вақте сервер хоб меравад. SQLite танҳо барои кор дар компютери маҳаллӣ бе танзимот истифода мешавад.
 
@@ -93,7 +107,7 @@ DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-eu-central-1.pooler.su
 
 ```
 server.js            — сервер, API
- db.js               — қабати база: PostgreSQL (DATABASE_URL) ё SQLite
+db.js                — қабати база: PostgreSQL (DATABASE_URL) ё SQLite
 package.json
 public/
   index.html         — саҳифаи асосӣ

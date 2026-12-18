@@ -349,6 +349,9 @@ async function main() {
   await home2.type('#resName', 'Тест Баста');
   await home2.type('#resPhone', '+992 93 111 22 33');
   await home2.evaluate(() => { const s = document.querySelector('#resTime'); s.value = '12:00'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+  // The page uses smooth scrolling; jump to the button first so the click is not in the middle of a scroll animation.
+  await home2.evaluate(() => { document.documentElement.style.scrollBehavior = 'auto'; document.querySelector('#resSubmit').scrollIntoView({ block: 'center', behavior: 'instant' }); });
+  await sleep(250);
   await home2.click('#resSubmit');
   await home2.waitForFunction(() => { const e = document.querySelector('#resError'); return !e.hidden && /ғайрифаъол|ҳеҷ вақти озод/.test(e.textContent); }, { timeout: 10000 });
   check('forced blocked slot is rejected client-side with message', true);
@@ -365,6 +368,8 @@ async function main() {
     return card && !card.classList.contains('blocked');
   }, { timeout: 10000, polling: 100 });
   check('slot 12:00 unblocked via UI', true);
+  await admin.evaluate(() => { document.documentElement.style.scrollBehavior = 'auto'; document.querySelector('#blockDayBtn').scrollIntoView({ block: 'center', behavior: 'instant' }); });
+  await sleep(250);
   await admin.click('#blockDayBtn');
   await admin.waitForFunction(() => [...document.querySelectorAll('.slot-card')].every((c) => c.classList.contains('blocked')), { timeout: 10000, polling: 100 });
   check('block whole day via UI', true);
