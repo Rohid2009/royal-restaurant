@@ -2,7 +2,7 @@
 :root{
   --bg:#f3efe6;--card:#fff;--ink:#1b1d17;--muted:#6f7167;--line:#e2dbcc;
   --dark:#12150f;--dark-2:#1a1f17;--gold:#c49a55;--gold-2:#e0bd80;--gold-deep:#9b7842;
-  --serif:'Playfair Display',Georgia,serif;--sans:'Manrope',Arial,sans-serif;
+  --serif:'Noto Serif Display',Georgia,serif;--sans:'Manrope',Arial,sans-serif;
 }
 *,*::before,*::after{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}

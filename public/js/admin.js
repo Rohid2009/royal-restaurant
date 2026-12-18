@@ -6,6 +6,11 @@
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = (n) => `${Math.round(Number(n) || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} смн`;
   const TOKEN_KEY = 'royal_admin_token';
+  /* Broken dish photo → fallback picture (no inline handlers, so the page works under CSP). */
+  document.addEventListener('error', (e) => {
+    const t = e.target;
+    if (t && t.tagName === 'IMG' && t.dataset.fallback !== '1' && !t.src.endsWith('/images/food.jpg')) { t.dataset.fallback = '1'; t.src = '/images/food.jpg'; }
+  }, true);
   const MONTHS = ['январ', 'феврал', 'март', 'апрел', 'май', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр'];
 
   const RES_LABELS = { new: 'Нав', confirmed: 'Тасдиқшуда', cancelled: 'Бекоршуда' };
@@ -353,7 +358,7 @@
     grid.innerHTML = state.menu.map((it) => `
       <article class="adm-dish${it.available ? '' : ' off'}">
         <div class="adm-dish-media">
-          <img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy" onerror="this.src='/images/food.jpg'">
+          <img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy">
           ${it.badge ? `<span class="adm-dish-badge">${esc(it.badge)}</span>` : ''}
         </div>
         <div class="adm-dish-body">

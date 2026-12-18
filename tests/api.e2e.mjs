@@ -34,7 +34,7 @@ const DATA_DIR = './data-e2e';
 const ADMIN_PASSWORD = 'e2e-pass-123';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pad = (n) => String(n).padStart(2, '0');
-const dstr = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const dstr = (offset = 0) => new Date(Date.now() + offset * 864e5).toLocaleDateString('en-CA', { timeZone: 'Asia/Dushanbe' });
 
 let proc = null;
 let serverErr = '';
@@ -88,7 +88,7 @@ function statusIs(name, res, expected) {
   check(name, res.status === expected, `expected ${expected}, got ${res.status}: ${JSON.stringify(res.data).slice(0, 180)}`);
 }
 
-const today = dstr(0), tomorrow = dstr(1), day3 = dstr(3);
+const today = dstr(0), tomorrow = dstr(1), bookDay = dstr(2), day3 = dstr(3);
 
 async function main() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
@@ -111,7 +111,7 @@ async function main() {
   check('steak price 145', steak && steak.price === 145);
   check('pasta price 78', pasta && pasta.price === 78);
 
-  r = await req('GET', `/api/availability?date=${today}`);
+  r = await req('GET', `/api/availability?date=${bookDay}`);
   statusIs('GET /api/availability', r, 200);
   check('availability returns 13 slots', Array.isArray(r.data.slots) && r.data.slots.length === 13, String(r.data.slots && r.data.slots.length));
   check('all slots available at start', r.data.slots.every((s) => s.available && !s.full && !s.blocked));
@@ -120,27 +120,27 @@ async function main() {
 
   console.log('2) Reservations — capacity, duplicates, validation');
   const resv = (name, phone, date, time, guests = 2, notes = '') => req('POST', '/api/reservations', { name, phone, date, time, guests, notes });
-  r = await resv('Фарҳод Назаров', '+992 90 100 00 01', today, '19:00', 4, 'назди тиреза');
+  r = await resv('Фарҳод Назаров', '+992 90 100 00 01', bookDay, '19:00', 4, 'назди тиреза');
   statusIs('create reservation', r, 201);
   check('reservation code format', /^RSV-[0-9A-F]{6}$/.test(r.data.code || ''), r.data.code);
   const firstRes = r.data.reservation;
   check('reservation saved status new', firstRes && firstRes.status === 'new' && firstRes.guests === 4 && firstRes.notes === 'назди тиреза');
 
-  r = await resv('Фарҳод Назаров', '+992 90 100 00 01', today, '19:00', 2);
+  r = await resv('Фарҳод Назаров', '+992 90 100 00 01', bookDay, '19:00', 2);
   statusIs('duplicate reservation -> 409', r, 409);
   check('duplicate message', /аллакай/.test(r.data.error || ''), r.data.error);
 
   let okCount = 0;
   for (let i = 2; i <= 8; i++) {
-    const rr = await resv(`Меҳмон ${i}`, `+992 90 100 00 0${i}`, today, '19:00', 2);
+    const rr = await resv(`Меҳмон ${i}`, `+992 90 100 00 0${i}`, bookDay, '19:00', 2);
     if (rr.status === 201) okCount += 1;
   }
   check('8 reservations accepted in one slot', okCount === 7, `accepted ${okCount} of 7`);
-  r = await resv('Меҳмони 9', '+992 90 100 00 09', today, '19:00', 2);
+  r = await resv('Меҳмони 9', '+992 90 100 00 09', bookDay, '19:00', 2);
   statusIs('9th reservation on full slot -> 409', r, 409);
   check('full slot message', /пур шуд/.test(r.data.error || ''), r.data.error);
 
-  r = await req('GET', `/api/availability?date=${today}`);
+  r = await req('GET', `/api/availability?date=${bookDay}`);
   let s1900 = r.data.slots.find((s) => s.time === '19:00');
   check('availability marks 19:00 full', s1900 && s1900.full && !s1900.available && s1900.booked === 8, JSON.stringify(s1900));
   const s2000 = r.data.slots.find((s) => s.time === '20:00');
@@ -148,11 +148,11 @@ async function main() {
 
   statusIs('validation: past date -> 400', await resv('Тест', '+992 90 111 22 33', dstr(-1), '19:00'), 400);
   statusIs('validation: too far date -> 400', await resv('Тест', '+992 90 111 22 33', dstr(120), '19:00'), 400);
-  statusIs('validation: bad time -> 400', await resv('Тест', '+992 90 111 22 33', today, '19:30'), 400);
-  statusIs('validation: bad phone -> 400', await resv('Тест', '123', today, '20:00'), 400);
-  statusIs('validation: short name -> 400', await resv('A', '+992 90 111 22 33', today, '20:00'), 400);
-  statusIs('validation: guests 0 -> 400', await resv('Тест', '+992 90 111 22 33', today, '20:00', 0), 400);
-  statusIs('validation: guests 21 -> 400', await resv('Тест', '+992 90 111 22 33', today, '20:00', 21), 400);
+  statusIs('validation: bad time -> 400', await resv('Тест', '+992 90 111 22 33', bookDay, '19:30'), 400);
+  statusIs('validation: bad phone -> 400', await resv('Тест', '123', bookDay, '20:00'), 400);
+  statusIs('validation: short name -> 400', await resv('A', '+992 90 111 22 33', bookDay, '20:00'), 400);
+  statusIs('validation: guests 0 -> 400', await resv('Тест', '+992 90 111 22 33', bookDay, '20:00', 0), 400);
+  statusIs('validation: guests 21 -> 400', await resv('Тест', '+992 90 111 22 33', bookDay, '20:00', 21), 400);
 
   console.log('3) Admin auth & protection');
   statusIs('admin login wrong password -> 401', await req('POST', '/api/admin/login', { password: 'wrong' }), 401);
@@ -217,11 +217,11 @@ async function main() {
   statusIs('PATCH reservation bad status -> 400', await req('PATCH', `/api/admin/reservations/${firstRes.id}`, { status: 'bogus' }, token), 400);
   statusIs('PATCH missing reservation -> 404', await req('PATCH', '/api/admin/reservations/999999', { status: 'confirmed' }, token), 404);
   statusIs('PATCH reservation cancelled', await req('PATCH', `/api/admin/reservations/${firstRes.id}`, { status: 'cancelled' }, token), 200);
-  r = await req('GET', `/api/availability?date=${today}`);
+  r = await req('GET', `/api/availability?date=${bookDay}`);
   s1900 = r.data.slots.find((s) => s.time === '19:00');
   check('cancel frees the slot (7/8, available)', s1900.booked === 7 && s1900.available && !s1900.full, JSON.stringify(s1900));
-  statusIs('rebook same phone after cancel works', await resv('Фарҳод Назаров', '+992 90 100 00 01', today, '19:00', 4), 201);
-  statusIs('slot full again after rebook -> 409', await resv('Лишний', '+992 90 100 00 99', today, '19:00', 2), 409);
+  statusIs('rebook same phone after cancel works', await resv('Фарҳод Назаров', '+992 90 100 00 01', bookDay, '19:00', 4), 201);
+  statusIs('slot full again after rebook -> 409', await resv('Лишний', '+992 90 100 00 99', bookDay, '19:00', 2), 409);
 
   console.log('6) Orders — server-side prices, validation, admin status');
   const orderBody = { name: 'Алишер Раҳимов', phone: '+992 92 777 88 99', type: 'delivery', address: 'кӯчаи Рӯдакӣ 95, ҳуҷраи 12', notes: 'Бе пиёз', items: [{ id: steak.id, qty: 2 }, { id: pasta.id, qty: 1 }] };
@@ -413,6 +413,56 @@ async function main() {
   check('exactly 8 of 12 parallel bookings accepted', accepted === 8 && full === 4, `accepted=${accepted} full=${full}`);
   r = await req('GET', `/api/availability?date=${day3}`);
   check('slot shows 8 booked after burst', r.data.slots.find((s) => s.time === '21:00').booked === 8);
+
+  console.log('12) Past slots, admin reactivation, errors, SEO files, headers');
+  statusIs('past date rejected', await resv('Тест', '+992 90 500 00 01', dstr(-1), '19:00'), 400);
+  r = await req('GET', `/api/availability?date=${today}`);
+  check('availability reports past flag', r.data.slots.every((s) => typeof s.past === 'boolean' && (!s.past || !s.available)));
+  r = await req('GET', `/api/availability?date=${bookDay}`);
+  check('future day has no past slots', r.data.slots.every((s) => s.past === false));
+  const pastSlot = (await req('GET', `/api/availability?date=${today}`)).data.slots.find((s) => s.past);
+  if (pastSlot) statusIs('slot that already passed today -> 400', await resv('Тест', '+992 90 500 00 02', today, pastSlot.time), 400);
+
+  // day3 21:00 is full (8/8) after section 11: cancel one, refill the seat, then reactivation must be refused.
+  r = await req('GET', '/api/admin/reservations', undefined, token2);
+  const burstRes = r.data.reservations.filter((x) => x.date === day3 && x.time === '21:00' && x.status !== 'cancelled');
+  statusIs('cancel one booking in a full slot', await req('PATCH', `/api/admin/reservations/${burstRes[0].id}`, { status: 'cancelled' }, token2), 200);
+  statusIs('freed seat can be booked', await resv('Нав Меҳмон', '+992 90 500 00 03', day3, '21:00', 2), 201);
+  r = await req('PATCH', `/api/admin/reservations/${burstRes[0].id}`, { status: 'confirmed' }, token2);
+  statusIs('reactivating into a full slot -> 409', r, 409);
+  r = await req('GET', `/api/availability?date=${day3}`);
+  check('slot still holds exactly 8', r.data.slots.find((s) => s.time === '21:00').booked === 8);
+  statusIs('unknown reservation id -> 404', await req('PATCH', '/api/admin/reservations/999999', { status: 'confirmed' }, token2), 404);
+
+  let raw = await fetch(BASE + '/api/contact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad' });
+  let rawText = await raw.text();
+  check('malformed JSON -> 400 JSON without stack trace', raw.status === 400 && /^\{/.test(rawText) && !/at |node_modules|\\/.test(rawText), `${raw.status} ${rawText.slice(0, 120)}`);
+  raw = await fetch(BASE + '/api/contact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'x'.repeat(120000) }) });
+  check('too large body -> 413 JSON', raw.status === 413 && (await raw.json()).ok === false);
+  raw = await fetch(BASE + '/no-such-page');
+  rawText = await raw.text();
+  check('unknown page -> custom 404 page', raw.status === 404 && /Саҳифа ёфт нашуд/.test(rawText));
+  r = await req('GET', '/api/no-such-thing');
+  check('unknown API -> 404 JSON', r.status === 404 && r.data && r.data.ok === false);
+
+  raw = await fetch(BASE + '/robots.txt');
+  rawText = await raw.text();
+  check('robots.txt hides admin and lists sitemap', raw.status === 200 && /Disallow: \/admin/.test(rawText) && /Sitemap: http/.test(rawText));
+  raw = await fetch(BASE + '/sitemap.xml');
+  check('sitemap.xml served', raw.status === 200 && /<urlset/.test(await raw.text()));
+  raw = await fetch(BASE + '/manifest.webmanifest');
+  check('web manifest served', raw.status === 200);
+  raw = await fetch(BASE + '/icons/icon-192.png');
+  check('app icon served with long cache', raw.status === 200 && /max-age=604800/.test(raw.headers.get('cache-control') || ''));
+  raw = await fetch(BASE + '/');
+  rawText = await raw.text();
+  check('home page has canonical + Open Graph + JSON-LD', !rawText.includes('%SITE_URL%') && /rel="canonical" href="http/.test(rawText) && /og:image" content="http/.test(rawText) && /application\/ld\+json/.test(rawText));
+  check('security headers (CSP, Permissions-Policy)', /default-src 'self'/.test(raw.headers.get('content-security-policy') || '') && !!raw.headers.get('permissions-policy'));
+  raw = await fetch(BASE + '/js/app.js');
+  check('static files are gzip-compressed', raw.headers.get('content-encoding') === 'gzip');
+
+  r = await req('GET', '/api/reviews');
+  check('reviews include rating stats', r.data.stats && r.data.stats.count === r.data.reviews.length && r.data.stats.avg >= 1 && r.data.stats.avg <= 5, JSON.stringify(r.data.stats));
 
   check('no server stderr output', serverErr.trim() === '', serverErr.slice(0, 300));
   await stopServer();

@@ -1,0 +1,16 @@
+{
+  "name": "Royal Restaurant — Душанбе",
+  "short_name": "Royal",
+  "description": "Меню, фармоиши таом ва ҷойгиркунии миз дар ресторани Royal.",
+  "lang": "tg",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#12150f",
+  "theme_color": "#12150f",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

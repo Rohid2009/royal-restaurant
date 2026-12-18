@@ -1,11 +1,19 @@
 'use strict';
 
 const express = require('express');
+const compression = require('compression');
 const path = require('node:path');
+const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { createDb, loadEnvFile } = require('./db');
 
 loadEnvFile(path.join(__dirname, '.env'));
+
+/* All dates and times (today, open hours, past slots) follow the restaurant's clock,
+ * not the hosting server's (Render runs in UTC). */
+process.env.TZ = process.env.TZ || 'Asia/Dushanbe';
+const SITE_URL = (process.env.SITE_URL || '').replace(/\/+$/, '');
+const MIN_LEAD_MINUTES = 30; // a table for today can be booked at least 30 minutes ahead
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -97,11 +105,29 @@ async function seedIfEmpty() {
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+app.use(compression());
 app.use(express.json({ limit: '100kb' }));
+
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: https:",
+  'frame-src https://www.openstreetmap.org',
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', CSP);
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   next();
 });
 
@@ -146,15 +172,25 @@ async function categoryNameTaken(name, excludeId = 0) {
 async function isSlotBlocked(date, time) {
   return !!(await db.get("SELECT id FROM blocked_slots WHERE date = ? AND (time = ? OR time = ?)", [date, time, 'all']));
 }
+/* True when the slot has already started (or starts in less than MIN_LEAD_MINUTES). */
+function isSlotPast(date, time) {
+  const today = localDate(0);
+  if (date < today) return true;
+  if (date > today) return false;
+  const now = new Date();
+  const [h, m] = time.split(':').map(Number);
+  return h * 60 + m < now.getHours() * 60 + now.getMinutes() + MIN_LEAD_MINUTES;
+}
 async function slotState(date) {
   const blockedRows = (await db.all('SELECT time FROM blocked_slots WHERE date = ?', [date])).map((r) => r.time);
   const blockedAll = blockedRows.includes('all');
-  const counts = new Map((await db.all("SELECT time, COUNT(*) AS c FROM reservations WHERE date = ? AND status != 'cancelled' GROUP BY time", [date])).map((r) => [r.time, r.c]));
+  const counts = new Map((await db.all("SELECT time, COUNT(*) AS c FROM reservations WHERE date = ? AND status != 'cancelled' GROUP BY time", [date])).map((r) => [r.time, Number(r.c)]));
   return { blockedAll, slots: SLOTS.map((t) => {
     const booked = counts.get(t) || 0;
     const blocked = blockedAll || blockedRows.includes(t);
     const full = booked >= SLOT_CAPACITY;
-    return { time: t, booked, capacity: SLOT_CAPACITY, blocked, full, available: !blocked && !full };
+    const past = isSlotPast(date, t);
+    return { time: t, booked, capacity: SLOT_CAPACITY, blocked, full, past, available: !blocked && !full && !past };
   }) };
 }
 
@@ -244,6 +280,7 @@ app.post('/api/reservations', wrap(async (req, res) => {
   if (date > localDate(90)) return fail(res, 400, 'Мизро то 90 рӯз пешакӣ ҷойгир кардан мумкин аст.');
   if (!SLOTS.includes(time)) return fail(res, 400, 'Вақти дуруст интихоб кунед.');
   if (!Number.isInteger(guests) || guests < 1 || guests > 20) return fail(res, 400, 'Шумораи меҳмонон аз 1 то 20 бошад.');
+  if (isSlotPast(date, time)) return fail(res, 400, 'Ин вақт аллакай гузаштааст ё хеле наздик аст. Лутфан вақти дертарро интихоб кунед.');
   // Check-then-insert runs one request at a time, so parallel bookings cannot overfill a slot.
   const code = makeCode('RSV');
   const rejected = await serializeReservations(async () => {
@@ -301,7 +338,8 @@ app.post('/api/orders', wrap(async (req, res) => {
 
 app.get('/api/reviews', wrap(async (req, res) => {
   const rows = await db.all('SELECT id, name, rating, text, created_at FROM reviews WHERE approved = 1 ORDER BY id DESC LIMIT 30');
-  res.json({ ok: true, reviews: rows });
+  const agg = await db.get('SELECT COUNT(*) AS c, COALESCE(AVG(rating), 0) AS a FROM reviews WHERE approved = 1');
+  res.json({ ok: true, reviews: rows, stats: { count: Number(agg.c), avg: Math.round(Number(agg.a) * 10) / 10 } });
 }));
 
 app.post('/api/reviews', wrap(async (req, res) => {
@@ -372,8 +410,18 @@ app.patch('/api/admin/reservations/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
   const status = String(req.body.status || '');
   if (!RES_STATUSES.includes(status)) return fail(res, 400, 'Ҳолати нодуруст.');
-  const info = await db.run('UPDATE reservations SET status = ? WHERE id = ?', [status, id]);
-  if (!info.changes) return fail(res, 404, 'Ҷойгиркунӣ ёфт нашуд.');
+  // Restoring a cancelled booking must not push its slot over capacity.
+  const rejected = await serializeReservations(async () => {
+    const row = await db.get('SELECT id, date, time, status FROM reservations WHERE id = ?', [id]);
+    if (!row) return [404, 'Ҷойгиркунӣ ёфт нашуд.'];
+    if (row.status === 'cancelled' && status !== 'cancelled') {
+      const taken = Number((await db.get("SELECT COUNT(*) AS c FROM reservations WHERE date = ? AND time = ? AND status != 'cancelled'", [row.date, row.time])).c);
+      if (taken >= SLOT_CAPACITY) return [409, 'Ин вақт аллакай пур аст — ҷойгиркуниро барқарор кардан мумкин нест.'];
+    }
+    await db.run('UPDATE reservations SET status = ? WHERE id = ?', [status, id]);
+    return null;
+  });
+  if (rejected) return fail(res, rejected[0], rejected[1]);
   res.json({ ok: true });
 }));
 
@@ -539,12 +587,54 @@ app.delete('/api/admin/messages/:id', auth, wrap(async (req, res) => {
 /* ------------------------------------------------------------------ */
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
-app.use(express.static(PUBLIC_DIR, { setHeaders: (res, filePath) => {
+
+/* Public address of the site, for canonical links, Open Graph and the sitemap.
+ * SITE_URL wins; otherwise it is taken from the request (only a plain host is trusted). */
+function siteUrl(req) {
+  if (SITE_URL) return SITE_URL;
+  const host = String(req.get('host') || '');
+  return /^[a-z0-9.-]+(:\d+)?$/i.test(host) ? `${req.protocol}://${host}` : '';
+}
+const escAttr = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let indexTemplate = null;
+app.get(['/', '/index.html'], (req, res, next) => {
+  try {
+    if (!indexTemplate || process.env.NODE_ENV !== 'production') indexTemplate = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  } catch (e) { return next(e); }
   res.setHeader('Cache-Control', 'no-cache');
+  res.type('html').send(indexTemplate.replaceAll('%SITE_URL%', escAttr(siteUrl(req))));
+});
+
+app.get('/robots.txt', (req, res) => {
+  const base = siteUrl(req);
+  res.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\n${base ? `\nSitemap: ${base}/sitemap.xml\n` : ''}`);
+});
+app.get('/sitemap.xml', (req, res) => {
+  const base = siteUrl(req);
+  res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${escAttr(base)}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n</urlset>\n`);
+});
+app.get('/favicon.ico', (req, res) => res.redirect(301, '/icons/icon-192.png'));
+
+app.use(express.static(PUBLIC_DIR, { index: false, setHeaders: (res, filePath) => {
+  // Photos and icons rarely change: let browsers keep them for a week. HTML/CSS/JS revalidate every time.
+  if (/[\\/](images|icons)[\\/]/.test(filePath)) res.setHeader('Cache-Control', 'public, max-age=604800');
+  else res.setHeader('Cache-Control', 'no-cache');
 } }));
 app.get('/admin', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'admin.html')));
 
 app.use('/api', (req, res) => fail(res, 404, 'Дархост ёфт нашуд.'));
+app.use((req, res) => res.status(404).sendFile(path.join(PUBLIC_DIR, '404.html')));
+
+/* Errors (bad JSON, too large body, anything unexpected): short JSON answer, never a stack trace. */
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') return fail(res, 400, 'Маълумоти фиристодашуда нодуруст аст.');
+  if (err && err.type === 'entity.too.large') return fail(res, 413, 'Маълумот хеле калон аст.');
+  console.error(`[error] ${req.method} ${req.path}:`, err && err.message ? err.message : err);
+  if (res.headersSent) return;
+  fail(res, (err && err.status >= 400 && err.status < 600) ? err.status : 500, 'Хатои сервер. Лутфан баъдтар кӯшиш кунед.');
+});
 
 /* ------------------------------------------------------------------ */
 /* Start                                                               */

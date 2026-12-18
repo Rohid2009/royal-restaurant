@@ -10,7 +10,13 @@
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = (n) => `${Math.round(Number(n) || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} смн`;
   const pad = (n) => String(n).padStart(2, '0');
-  const localToday = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  /* Restaurant clock: Dushanbe time, whatever timezone the visitor's device uses. */
+  const TZ = 'Asia/Dushanbe';
+  const tzFmt = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const tzParts = (offsetDays = 0) => Object.fromEntries(tzFmt.formatToParts(new Date(Date.now() + offsetDays * 864e5)).map((p) => [p.type, p.value]));
+  const localToday = (offset = 0) => { const p = tzParts(offset); return `${p.year}-${p.month}-${p.day}`; };
+  const nowHours = () => { const p = tzParts(0); return Number(p.hour) + Number(p.minute) / 60; };
+  const isOpenNow = () => { const h = nowHours(); return h >= 10 && h < 23; };
   const dateLabel = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${d} ${MONTHS[m - 1]} ${y}`; };
 
   async function api(url, opts = {}) {
@@ -55,6 +61,7 @@
 
   /* ---------- Counters ---------- */
   function animateCount(el) {
+    el.dataset.animated = '1';
     const target = parseFloat(el.dataset.count);
     const dec = parseInt(el.dataset.decimal || '0', 10);
     const dur = 1700;
@@ -100,15 +107,14 @@
 
   /* ---------- Open status ---------- */
   function updateOpenStatus() {
-    const now = new Date();
-    const h = now.getHours() + now.getMinutes() / 60;
-    const open = h >= 10 && h < 23;
+    const open = isOpenNow();
     const hero = $('#openStatus');
     hero.classList.toggle('closed', !open);
     hero.querySelector('span').textContent = open ? 'Ҳозир кушода' : 'Ҳоло пӯшида';
     const foot = $('#footerStatus');
     foot.classList.toggle('closed', !open);
     foot.lastChild.textContent = open ? ' Ҳозир кушода' : ' Ҳоло пӯшида';
+    $('#cartClosed').hidden = open;
   }
   updateOpenStatus();
   setInterval(updateOpenStatus, 60000);
@@ -119,13 +125,25 @@
   const mobileNav = $('#mobileNav');
   const cartDrawer = $('#cartDrawer');
   function lockBody(lock) { document.body.classList.toggle('locked', lock); }
+  /* Show/hide a panel: hidden panels are inert, so keyboard and screen readers skip them. */
+  let lastFocus = null;
+  function setPanel(el, open, focusSel) {
+    el.classList.toggle('open', open);
+    el.setAttribute('aria-hidden', open ? 'false' : 'true');
+    el.inert = !open;
+    if (open) {
+      lastFocus = document.activeElement;
+      const target = focusSel ? $(focusSel, el) : el.querySelector('button, a, input, textarea, select');
+      if (target) setTimeout(() => target.focus({ preventScroll: true }), 60);
+    } else if (lastFocus && document.contains(lastFocus) && el.contains(document.activeElement)) {
+      lastFocus.focus({ preventScroll: true });
+    }
+  }
   function closeMobileNav() {
-    mobileNav.classList.remove('open');
-    mobileNav.setAttribute('aria-hidden', 'true');
+    if (mobileNav.classList.contains('open')) setPanel(mobileNav, false);
   }
   function openMobileNav() {
-    mobileNav.classList.add('open');
-    mobileNav.setAttribute('aria-hidden', 'false');
+    setPanel(mobileNav, true);
     overlay.classList.add('show');
     lockBody(true);
   }
@@ -143,12 +161,22 @@
     syncOverlay();
   });
 
+  /* Broken dish photo → fallback picture (once). */
+  document.addEventListener('error', (e) => {
+    const t = e.target;
+    if (t && t.tagName === 'IMG' && t.dataset.fallback !== '1' && t.closest('.dish-media, .cart-item')) {
+      t.dataset.fallback = '1';
+      t.src = '/images/food.jpg';
+    }
+  }, true);
+
   /* ---------- Menu ---------- */
   const menuGrid = $('#menuGrid');
   const chipsEl = $('#menuChips');
   let menuItems = [];
   const menuById = new Map();
   let activeCategory = 'Ҳама';
+  let deepLinkDone = false;
   let searchQuery = '';
 
   function renderChips(categories) {
@@ -183,7 +211,7 @@
     menuGrid.innerHTML = list.map((it, i) => `
       <article class="dish-card" style="animation-delay:${Math.min(i, 9) * 45}ms">
         <div class="dish-media">
-          <img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy" onerror="this.src='/images/food.jpg'">
+          <img src="${esc(it.image)}" alt="${esc(it.name)}" loading="lazy" decoding="async" width="400" height="300">
           ${it.badge ? `<span class="dish-badge">${esc(it.badge)}</span>` : ''}
         </div>
         <div class="dish-body">
@@ -192,11 +220,21 @@
           <div class="dish-foot">
             <div class="dish-price">${fmt(it.price)}</div>
             <button type="button" class="dish-add" data-add="${it.id}" aria-label="Ба сабад илова кардан: ${esc(it.name)}" title="Ба сабад илова кардан">
+              <span class="dish-qty" aria-hidden="true"></span>
               <svg class="ic"><use href="#i-plus"/></svg>
             </button>
           </div>
         </div>
       </article>`).join('');
+    syncDishButtons();
+  }
+
+  function syncDishButtons() {
+    $$('[data-add]', menuGrid).forEach((btn) => {
+      const line = cart.find((c) => c.id === Number(btn.dataset.add));
+      btn.classList.toggle('in-cart', !!line);
+      btn.querySelector('.dish-qty').textContent = line ? line.qty : '';
+    });
   }
 
   async function loadMenu() {
@@ -208,6 +246,11 @@
       renderChips(data.categories || []);
       renderMenu();
       syncCart();
+      if (!deepLinkDone && location.hash.length > 1) {
+        deepLinkDone = true;
+        const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+        if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'start' }));
+      }
     } catch (err) {
       menuGrid.innerHTML = `<div class="menu-empty"><h4>Менюро бор кардан нашуд</h4><p>Лутфан саҳифаро аз нав кушоед.</p></div>`;
     }
@@ -266,10 +309,7 @@
     // remove items that no longer exist
     cart = cart.filter((c) => menuById.has(c.id));
     saveCart();
-    const count = cartCount();
-    const badge = $('#cartCount');
-    badge.textContent = count;
-    badge.classList.toggle('show', count > 0);
+    badgeSync();
 
     const items = cart.map((c) => ({ ...menuById.get(c.id), qty: c.qty }));
     const hasItems = items.length > 0;
@@ -281,7 +321,7 @@
 
     $('#cartItems').innerHTML = items.map((it) => `
       <div class="cart-item" data-id="${it.id}">
-        <img class="ci-img" src="${esc(it.image)}" alt="${esc(it.name)}" onerror="this.src='/images/food.jpg'">
+        <img class="ci-img" src="${esc(it.image)}" alt="${esc(it.name)}">
         <div>
           <div class="ci-name">${esc(it.name)}</div>
           <div class="ci-price">${fmt(it.price)} × ${it.qty} = ${fmt(it.price * it.qty)}</div>
@@ -309,16 +349,15 @@
 
   function openCart() {
     $('#toast').classList.remove('show');
-    cartDrawer.classList.add('open');
-    cartDrawer.setAttribute('aria-hidden', 'false');
+    setPanel(cartDrawer, true, '#cartClose');
     syncOverlay();
   }
   function closeCart() {
-    cartDrawer.classList.remove('open');
-    cartDrawer.setAttribute('aria-hidden', 'true');
+    if (cartDrawer.classList.contains('open')) setPanel(cartDrawer, false);
     syncOverlay();
   }
   $('#cartOpen').addEventListener('click', openCart);
+  $('#barCart').addEventListener('click', openCart);
   $('#cartClose').addEventListener('click', closeCart);
   $('#cartGoMenu').addEventListener('click', () => {
     closeCart();
@@ -387,6 +426,10 @@
     const badge = $('#cartCount');
     badge.textContent = count;
     badge.classList.toggle('show', count > 0);
+    const bar = $('#barCount');
+    bar.textContent = count;
+    bar.hidden = count === 0;
+    syncDishButtons();
   }
 
   $('#ordAgain').addEventListener('click', () => {
@@ -419,7 +462,7 @@
     }
     const avail = slotInfo.filter((s) => s.available);
     resTime.innerHTML = slotInfo.map((s) => {
-      const suffix = s.blocked ? ' — баста' : (s.full ? ' — пур' : '');
+      const suffix = s.past ? ' — гузашт' : (s.blocked ? ' — баста' : (s.full ? ' — пур' : ''));
       return `<option value="${s.time}"${s.available ? '' : ' disabled'}>${s.time}${suffix}</option>`;
     }).join('');
     const target = slotInfo.find((s) => s.time === prev && s.available)
@@ -431,9 +474,11 @@
       resSlotHint.classList.add('warn');
       resSlotHint.hidden = false;
     } else if (avail.length < slotInfo.length) {
-      const blocked = slotInfo.filter((s) => s.blocked).length;
-      const full = slotInfo.filter((s) => s.full && !s.blocked).length;
+      const blocked = slotInfo.filter((s) => s.blocked && !s.past).length;
+      const full = slotInfo.filter((s) => s.full && !s.blocked && !s.past).length;
       const parts = [];
+      const past = slotInfo.filter((s) => s.past).length;
+      if (past) parts.push(`${past} вақт гузашт`);
       if (blocked) parts.push(`${blocked} вақт баста`);
       if (full) parts.push(`${full} вақт пур`);
       resSlotHint.textContent = `Вақтҳои ғайрифаъол: ${parts.join(', ')}.`;
@@ -452,6 +497,11 @@
       const data = await api(`/api/availability?date=${encodeURIComponent(date)}`);
       slotInfo = data.slots || [];
     } catch (e) { slotInfo = []; }
+    // Today is already over (or every slot has passed): offer tomorrow instead.
+    if (date === localToday(0) && slotInfo.length && slotInfo.every((s) => s.past)) {
+      resDate.value = localToday(1);
+      return refreshAvailability();
+    }
     renderTimeOptions();
   }
 
@@ -603,10 +653,23 @@
   sliderEl.addEventListener('mouseenter', () => clearInterval(autoTimer));
   sliderEl.addEventListener('mouseleave', restartAuto);
 
+  function showRating(stats) {
+    if (!stats || !stats.count) return;
+    const avg = Number(stats.avg) || 0;
+    const avgText = avg.toFixed(1).replace('.', ',');
+    $('#heroRating').innerHTML = `<strong>${avgText}</strong> аз 5 · ${stats.count} тақризи меҳмонон`;
+    $('#heroStars').setAttribute('aria-label', `Баҳо: ${avgText} аз 5`);
+    $$('#heroStars .ic').forEach((st, i) => st.classList.toggle('off', i >= Math.round(avg)));
+    const stat = $('#statRating');
+    stat.dataset.count = String(avg);
+    if (stat.dataset.animated) stat.textContent = avgText;
+  }
+
   async function loadReviews() {
     try {
       const data = await api('/api/reviews');
       reviews = data.reviews || [];
+      showRating(data.stats);
     } catch (e) { reviews = []; }
     renderReviews();
     restartAuto();
@@ -622,14 +685,11 @@
   }
   $$('#ratingInput button').forEach((b) => b.addEventListener('click', () => { rating = Number(b.dataset.value); paintRating(); }));
   function openReviewModal() {
-    reviewModal.classList.add('open');
-    reviewModal.setAttribute('aria-hidden', 'false');
+    setPanel(reviewModal, true, '#reviewName');
     lockBody(true);
-    setTimeout(() => $('#reviewName').focus(), 250);
   }
   function closeReviewModal() {
-    reviewModal.classList.remove('open');
-    reviewModal.setAttribute('aria-hidden', 'true');
+    setPanel(reviewModal, false);
     lockBody(mobileNav.classList.contains('open') || cartDrawer.classList.contains('open'));
   }
   $('#reviewOpen').addEventListener('click', openReviewModal);
@@ -674,13 +734,11 @@
     lightboxImg.src = el.dataset.lightbox;
     lightboxImg.alt = el.dataset.caption || '';
     lightboxCaption.textContent = el.dataset.caption || '';
-    lightbox.classList.add('open');
-    lightbox.setAttribute('aria-hidden', 'false');
+    if (!lightbox.classList.contains('open')) setPanel(lightbox, true, '#lightboxClose');
     lockBody(true);
   }
   function closeLightbox() {
-    lightbox.classList.remove('open');
-    lightbox.setAttribute('aria-hidden', 'true');
+    setPanel(lightbox, false);
     lockBody(mobileNav.classList.contains('open') || cartDrawer.classList.contains('open') || reviewModal.classList.contains('open'));
   }
   gItems.forEach((el, i) => el.addEventListener('click', () => showLightbox(i)));
