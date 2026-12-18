@@ -28,7 +28,7 @@ let serverErr = '';
 async function startServer() {
   proc = spawn(process.execPath, ['server.js'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, ADMIN_PASSWORD, TOKEN_SECRET: 'fixed-ui-secret' },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, ADMIN_PASSWORD, TOKEN_SECRET: 'fixed-ui-secret', DATABASE_URL: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   serverErr = '';

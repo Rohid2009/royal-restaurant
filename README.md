@@ -14,7 +14,7 @@
 - Галерея бо lightbox, харита, шакли тамос
 - Мутобиқ ба телефон, планшет ва компютер (responsive)
 
-**Бекенд (Node.js + Express + SQLite)**
+**Бекенд (Node.js + Express; PostgreSQL/Supabase ё SQLite)**
 - `GET /api/menu` — меню ва категорияҳо аз база
 - `GET /api/availability?date=YYYY-MM-DD` — вақтҳои озод/баста/пур барои сана
 - `POST /api/reservations` — ҷойгиркунии миз (лимити 8 миз ба ҳар вақт, пешгирии такрорӣ, рад кардани вақти баста)
@@ -35,6 +35,7 @@
 
 **Санҷишҳо**
 - `npm test` — санҷиши пурраи API (фармоишҳо, ҷойгиркунӣ, админ, блоки вақтҳо, категорияҳо, нигоҳдории маълумот пас аз бозоғозии сервер; базаи ҷудогонаи `data-e2e`)
+- `TEST_PG=1 npm test` — ҳамин санҷишҳо (149) дар PostgreSQL аз `DATABASE_URL` (ё `.env`); дар аввал ва охир ҷадвалҳоро тоза мекунад — танҳо барои базаи санҷишӣ истифода баред
 - `npm i --no-save puppeteer-core && node tests/ui.e2e.mjs` — санҷиши браузерии интерфейс (сабад, ҷойгиркунӣ, панели идора)
 
 ## Оғоз кардан (маҳаллӣ)
@@ -50,7 +51,15 @@ npm start
 - Панели идора: http://127.0.0.1:3000/admin
 - Рамзи пешфарзи админ: `royal2026` — **ҳатман иваз кунед** (тавассути `ADMIN_PASSWORD`)
 
-Базаи маълумот худкор дар `data/royal.db` сохта мешавад ва бо 18 таом ва 5 тақриз пур карда мешавад.
+Базаи маълумот:
+- **SQLite (пешфарз)** — агар `DATABASE_URL` гузошта нашуда бошад, база дар `data/royal.db` сохта мешавад ва бо 18 таом ва 5 тақриз пур карда мешавад.
+- **PostgreSQL (Supabase)** — агар `DATABASE_URL` дар муҳит ё дар файли `.env` бошад, ҳамаи маълумот дар PostgreSQL нигоҳ дошта мешавад. Ҷадвалҳо ва маълумоти аввали худкор сохта мешаванд. Файли `.env` (дар git нест):
+
+```
+DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-eu-central-1.pooler.supabase.com:5432/postgres?sslmode=require
+```
+
+Барои баргарданд ба SQLite: `DATABASE_URL=` (холӣ) гузоред ё сатри `.env`-ро нест кунед.
 
 ### Тағйир додани маълумоти ресторан
 - Рақами телефон, WhatsApp, суроға, email: дар `public/index.html` ва `public/js/app.js` (`WA_NUMBER`) иваз кунед.
@@ -63,12 +72,12 @@ npm start
 **1. Render (ройгон, осонтарин)** — репозиторий аллакай дар GitHub: <https://github.com/Rohid2009/royal-restaurant>
 1. Ба [dashboard.render.com](https://dashboard.render.com) ворид шавед (тавассути GitHub).
 2. Ба <https://render.com/deploy?repo=https://github.com/Rohid2009/royal-restaurant> гузаред — Render файли `render.yaml`-ро хонда, Blueprint-ро пешниҳод мекунад.
-3. **Apply**-ро пахш кунед; ҳангоми пуркунӣ `ADMIN_PASSWORD`-и худро нависед (`TOKEN_SECRET` худкор сохта мешавад).
+3. **Apply**-ро пахш кунед; ҳангоми пуркунӣ `DATABASE_URL` (сатри пайвастшавии Supabase, порти 5432) ва `ADMIN_PASSWORD`-и худро нависед (`TOKEN_SECRET` худкор сохта мешавад).
 4. Пас аз 2–4 дақиқа сайт дар `https://royal-restaurant.onrender.com` (ё номи дигар, агар банд бошад) кушода мешавад; панели идора: `/admin`.
 
-Ба таври дастӣ: **New → Web Service** → репозиторий → Build `npm install`, Start `npm start`, Plan **Free**; Environment: `HOST=0.0.0.0`, `ADMIN_PASSWORD=...`.
+Ба таври дастӣ: **New → Web Service** → репозиторий → Build `npm install`, Start `npm start`, Plan **Free**; Environment: `HOST=0.0.0.0`, `ADMIN_PASSWORD=...`, `DATABASE_URL=...`.
 
-**2. Railway / Koyeb / Fly.io** — репозиторийро пайваст кунед ё `Dockerfile`-ро истифода баред. Ҳамин ду тағйирёбанда лозим аст: `HOST=0.0.0.0`, `ADMIN_PASSWORD`.
+**2. Railway / Koyeb / Fly.io** — репозиторийро пайваст кунед ё `Dockerfile`-ро истифода баред. Ҳамин се тағйирёбанда лозим аст: `HOST=0.0.0.0`, `ADMIN_PASSWORD`, `DATABASE_URL`.
 
 **3. Домен**
 - Зердомени ройгони хостинг (`royal-restaurant.onrender.com`) — фавран, ройгон, HTTPS дорад.
@@ -76,12 +85,15 @@ npm start
 - Ҳамингуна **eu.org** (ройгон, тасдиқ 2–4 ҳафта) метавонад барои сайти тиҷорӣ рад шавад. Домени боэътимод: `.com`/`.tj` аз регистратор (аз ~$8–15 дар сол).
 - Домени худро ба хостинг дар танзимоти **Custom Domain** пайваст кунед (HTTPS худкор фаъол мешавад).
 
-**Муҳим дар бораи база:** дар тарифи ройгони Render диск муваққатӣ аст — ҳангоми хоб рафтан (баъди 15 дақиқаи бедархост), аз нав нашр ё оғоз кардан маълумоти `data/royal.db` тоза мешавад. Барои нигоҳдории доимӣ: диск (Disk)-и доимӣ пайваст кунед (тарифи пулакӣ) ва `DATA_DIR`-ро ба роҳи он нишон диҳед, ё базаро ба PostgreSQL (масалан Supabase/Neon, ройгон) кӯчонед.
+**Муҳим дар бораи база:** дар тарифи ройгони Render диск муваққатӣ аст — ҳангоми хоб рафтан (баъди 15 дақиқаи бедархост), аз нав нашр ё оғоз кардан маълумоти `data/royal.db` тоза мешавад. Аз ин рӯ `DATABASE_URL`-ро ба Supabase пайваст кунед: дар ин ҳолат фармоишҳо, ҷойгиркуниҳо, тақризҳо ва тағйироти меню дар PostgreSQL мемонанд, ҳатто вақте сервер хоб меравад. SQLite танҳо барои кор дар компютери маҳаллӣ бе танзимот истифода мешавад.
+
+**Supabase (ройгон)** — лоиҳаи `royal-restaurant` сохта шудааст. Барои дидани сатри пайвастшавӣ: Supabase Dashboard → Project → **Connect** → *Connection string* → *Session pooler* (порт 5432). Ҳамин сатрро дар Render ба `DATABASE_URL` гузоред. Парол ва сатри пурраро дар git нанависед — онҳо танҳо дар `.env` (маҳаллӣ) ва дар танзимоти Render мебошанд.
 
 ## Сохтори лоиҳа
 
 ```
-server.js            — сервер, API, базаи SQLite
+server.js            — сервер, API
+ db.js               — қабати база: PostgreSQL (DATABASE_URL) ё SQLite
 package.json
 public/
   index.html         — саҳифаи асосӣ

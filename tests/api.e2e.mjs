@@ -5,6 +5,28 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import pg from 'pg';
+import { createRequire } from 'node:module';
+const { pgClientConfig } = createRequire(import.meta.url)('../db.js');
+
+/* By default the suite runs against a throw-away SQLite database (data-e2e).
+ * Set TEST_PG=1 to run the exact same suite against PostgreSQL from DATABASE_URL (.env or env). */
+const USE_PG = process.env.TEST_PG === '1';
+let PG_URL = '';
+if (USE_PG) {
+  PG_URL = process.env.DATABASE_URL || '';
+  if (!PG_URL && fs.existsSync('.env')) {
+    const m = /^DATABASE_URL=(.*)$/m.exec(fs.readFileSync('.env', 'utf8'));
+    if (m) PG_URL = m[1].trim().replace(/^["']|["']$/g, '');
+  }
+  if (!PG_URL) { console.error('TEST_PG=1 needs DATABASE_URL'); process.exit(1); }
+}
+async function resetPg() {
+  const c = new pg.Client(pgClientConfig(PG_URL));
+  await c.connect();
+  await c.query('DROP TABLE IF EXISTS menu_items, reservations, orders, reviews, messages, categories, blocked_slots CASCADE');
+  await c.end();
+}
 
 const PORT = 3123;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -16,20 +38,23 @@ const dstr = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + off
 
 let proc = null;
 let serverErr = '';
+let serverOut = '';
 async function startServer() {
   proc = spawn(process.execPath, ['server.js'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, ADMIN_PASSWORD, TOKEN_SECRET: 'fixed-e2e-secret' },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, ADMIN_PASSWORD, TOKEN_SECRET: 'fixed-e2e-secret', DATABASE_URL: USE_PG ? PG_URL : '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   serverErr = '';
+  serverOut = '';
   proc.stderr.on('data', (d) => { serverErr += d.toString(); });
-  proc.stdout.on('data', () => {});
-  for (let i = 0; i < 80; i++) {
+  proc.stdout.on('data', (d) => { serverOut += d.toString(); });
+  // PostgreSQL over a remote pooler can need several seconds for schema init + seed.
+  for (let i = 0; i < 250; i++) {
     await sleep(120);
     try { const r = await fetch(`${BASE}/api/health`); if (r.ok) return; } catch (e) { /* not ready */ }
   }
-  throw new Error('Server did not start: ' + serverErr);
+  throw new Error('Server did not start: ' + serverErr + serverOut);
 }
 async function stopServer() {
   if (!proc) return;
@@ -67,7 +92,15 @@ const today = dstr(0), tomorrow = dstr(1), day3 = dstr(3);
 
 async function main() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  if (USE_PG) await resetPg();
   await startServer();
+  if (USE_PG) {
+    const h = (await req('GET', '/api/health')).data;
+    check('server is running on PostgreSQL', h && h.db === 'postgres', JSON.stringify(h));
+  } else {
+    const h = (await req('GET', '/api/health')).data;
+    check('server is running on SQLite', h && h.db === 'sqlite', JSON.stringify(h));
+  }
   console.log('1) Public menu & availability');
   let r = await req('GET', '/api/menu');
   statusIs('GET /api/menu', r, 200);
@@ -323,7 +356,17 @@ async function main() {
   const beforeSlot = r.data.slots.find((s) => s.time === '18:00');
 
   await stopServer();
-  check('database file exists on disk', fs.existsSync(`${DATA_DIR}/royal.db`));
+  if (USE_PG) {
+    const c = new pg.Client(pgClientConfig(PG_URL));
+    await c.connect();
+    const rows = (await c.query("SELECT code FROM reservations WHERE code = $1", [firstRes.code])).rows;
+    const rows2 = (await c.query('SELECT code, total FROM orders WHERE code = $1', [order1.code])).rows;
+    const rows3 = (await c.query('SELECT name FROM menu_items WHERE id = $1', [persistDish.id])).rows;
+    await c.end();
+    check('rows exist in PostgreSQL while server is stopped', rows.length === 1 && rows2.length === 1 && rows2[0].total === 368 && rows3.length === 1 && rows3[0].name === 'Таоми мавсимӣ', JSON.stringify({ rows, rows2, rows3 }));
+  } else {
+    check('database file exists on disk', fs.existsSync(`${DATA_DIR}/royal.db`));
+  }
   await startServer();
 
   r = await req('GET', '/api/health');
@@ -375,6 +418,7 @@ if (fatal || failures.length) {
   failures.forEach((f) => console.log(' - ' + f));
   process.exitCode = 1;
 } else {
-  console.log(`\nRESULT: ALL PASSED — ${passed} checks`);
+  console.log(`\nRESULT: ALL PASSED — ${passed} checks${USE_PG ? ' (PostgreSQL)' : ' (SQLite)'}`);
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  if (USE_PG) await resetPg();
 }

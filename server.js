@@ -2,14 +2,16 @@
 
 const express = require('express');
 const path = require('node:path');
-const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { createDb, loadEnvFile } = require('./db');
+
+loadEnvFile(path.join(__dirname, '.env'));
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'royal2026';
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DATABASE_URL = process.env.DATABASE_URL || '';
 const TOKEN_TTL = 12 * 60 * 60 * 1000;
 
 const SLOTS = ['10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00', '21:00', '22:00'];
@@ -19,77 +21,10 @@ const RES_STATUSES = ['new', 'confirmed', 'cancelled'];
 const ORD_STATUSES = ['new', 'preparing', 'delivered', 'cancelled'];
 
 /* ------------------------------------------------------------------ */
-/* Database                                                            */
+/* Database: Supabase PostgreSQL when DATABASE_URL is set, SQLite otherwise */
 /* ------------------------------------------------------------------ */
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const db = new DatabaseSync(path.join(DATA_DIR, 'royal.db'));
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec(`
-CREATE TABLE IF NOT EXISTS menu_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  price INTEGER NOT NULL,
-  category TEXT NOT NULL,
-  image TEXT NOT NULL DEFAULT '',
-  badge TEXT,
-  available INTEGER NOT NULL DEFAULT 1,
-  sort INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS reservations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  code TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  date TEXT NOT NULL,
-  time TEXT NOT NULL,
-  guests INTEGER NOT NULL,
-  notes TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'new',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS orders (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  code TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  type TEXT NOT NULL,
-  address TEXT NOT NULL DEFAULT '',
-  notes TEXT NOT NULL DEFAULT '',
-  items TEXT NOT NULL,
-  total INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'new',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS reviews (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  rating INTEGER NOT NULL,
-  text TEXT NOT NULL,
-  approved INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  phone TEXT NOT NULL DEFAULT '',
-  message TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE TABLE IF NOT EXISTS categories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  sort INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS blocked_slots (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  date TEXT NOT NULL,
-  time TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE(date, time)
-);
-`);
+const db = createDb({ dataDir: DATA_DIR, databaseUrl: DATABASE_URL });
 
 const SEED_MENU = [
   ['Стейки Signature', 'Гӯшти нарми гов бо сабзавоти мавсимӣ ва соуси махсус.', 145, 'Таомҳои асосӣ', '/images/steak.jpg', 'Хит'],
@@ -120,38 +55,40 @@ const SEED_REVIEWS = [
   ['Рустам Шарипов', 4, 'Пицца хеле болаззат буд. Нархҳо мувофиқи сифат.'],
 ];
 
-function seedIfEmpty() {
-  const menuCount = db.prepare('SELECT COUNT(*) AS c FROM menu_items').get().c;
+async function seedIfEmpty() {
+  const menuCount = (await db.get('SELECT COUNT(*) AS c FROM menu_items')).c;
   if (menuCount === 0) {
-    const ins = db.prepare('INSERT INTO menu_items (name, description, price, category, image, badge, sort) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    SEED_MENU.forEach((m, i) => ins.run(m[0], m[1], m[2], m[3], m[4], m[5], i + 1));
+    for (let i = 0; i < SEED_MENU.length; i++) {
+      const m = SEED_MENU[i];
+      await db.run('INSERT INTO menu_items (name, description, price, category, image, badge, sort) VALUES (?, ?, ?, ?, ?, ?, ?)', [m[0], m[1], m[2], m[3], m[4], m[5], i + 1]);
+    }
   }
-  const revCount = db.prepare('SELECT COUNT(*) AS c FROM reviews').get().c;
+  const revCount = (await db.get('SELECT COUNT(*) AS c FROM reviews')).c;
   if (revCount === 0) {
-    const ins = db.prepare('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 1)');
-    SEED_REVIEWS.forEach((r) => ins.run(r[0], r[1], r[2]));
+    for (const r of SEED_REVIEWS) {
+      await db.run('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 1)', [r[0], r[1], r[2]]);
+    }
   }
-  const catCount = db.prepare('SELECT COUNT(*) AS c FROM categories').get().c;
+  const catCount = (await db.get('SELECT COUNT(*) AS c FROM categories')).c;
   if (catCount === 0) {
-    const ins = db.prepare('INSERT OR IGNORE INTO categories (name, sort) VALUES (?, ?)');
-    CATEGORIES.forEach((c, i) => ins.run(c, i + 1));
+    for (let i = 0; i < CATEGORIES.length; i++) {
+      await db.run('INSERT INTO categories (name, sort) VALUES (?, ?) ON CONFLICT DO NOTHING', [CATEGORIES[i], i + 1]);
+    }
   }
   // Make sure every category used by a menu item exists (e.g. old databases).
-  const known = new Set(db.prepare('SELECT name FROM categories').all().map((r) => r.name));
-  let maxSort = db.prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM categories').get().m;
-  const insCat = db.prepare('INSERT OR IGNORE INTO categories (name, sort) VALUES (?, ?)');
-  for (const row of db.prepare('SELECT DISTINCT category FROM menu_items').all()) {
+  const known = new Set((await db.all('SELECT name FROM categories')).map((r) => r.name));
+  let maxSort = (await db.get('SELECT COALESCE(MAX(sort), 0) AS m FROM categories')).m;
+  for (const row of await db.all('SELECT DISTINCT category FROM menu_items')) {
     if (row.category && !known.has(row.category)) {
       maxSort += 1;
-      insCat.run(row.category, maxSort);
+      await db.run('INSERT INTO categories (name, sort) VALUES (?, ?) ON CONFLICT DO NOTHING', [row.category, maxSort]);
       known.add(row.category);
     }
   }
 }
-seedIfEmpty();
 
 /* ------------------------------------------------------------------ */
-/* Helpers                                                             */
+/* App & helpers                                                       */
 /* ------------------------------------------------------------------ */
 
 const app = express();
@@ -164,6 +101,14 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
+
+/* Express 4 does not catch rejected promises: wrap every async handler. */
+const wrap = (fn) => (req, res) => {
+  Promise.resolve(fn(req, res)).catch((err) => {
+    console.error(`[error] ${req.method} ${req.path}:`, err && err.message ? err.message : err);
+    if (!res.headersSent) fail(res, 500, 'Хатои сервер. Лутфан баъдтар кӯшиш кунед.');
+  });
+};
 
 const PHONE_RE = /^\+?[\d\s\-()]{7,20}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -187,20 +132,21 @@ function makeCode(prefix) {
 function fail(res, status, error) {
   return res.status(status).json({ ok: false, error });
 }
-function categoryExists(name) {
-  return !!db.prepare('SELECT id FROM categories WHERE name = ?').get(name);
+async function categoryExists(name) {
+  return !!(await db.get('SELECT id FROM categories WHERE name = ?', [name]));
 }
-function categoryNameTaken(name, excludeId = 0) {
+async function categoryNameTaken(name, excludeId = 0) {
   const target = String(name).trim().toLowerCase();
-  return db.prepare('SELECT id, name FROM categories WHERE id != ?').all(excludeId).some((r) => r.name.trim().toLowerCase() === target);
+  const rows = await db.all('SELECT id, name FROM categories WHERE id != ?', [excludeId]);
+  return rows.some((r) => r.name.trim().toLowerCase() === target);
 }
-function isSlotBlocked(date, time) {
-  return !!db.prepare('SELECT id FROM blocked_slots WHERE date = ? AND (time = ? OR time = ?)').get(date, time, 'all');
+async function isSlotBlocked(date, time) {
+  return !!(await db.get("SELECT id FROM blocked_slots WHERE date = ? AND (time = ? OR time = ?)", [date, time, 'all']));
 }
-function slotState(date) {
-  const blockedRows = db.prepare('SELECT time FROM blocked_slots WHERE date = ?').all(date).map((r) => r.time);
+async function slotState(date) {
+  const blockedRows = (await db.all('SELECT time FROM blocked_slots WHERE date = ?', [date])).map((r) => r.time);
   const blockedAll = blockedRows.includes('all');
-  const counts = new Map(db.prepare("SELECT time, COUNT(*) AS c FROM reservations WHERE date = ? AND status != 'cancelled' GROUP BY time").all(date).map((r) => [r.time, r.c]));
+  const counts = new Map((await db.all("SELECT time, COUNT(*) AS c FROM reservations WHERE date = ? AND status != 'cancelled' GROUP BY time", [date])).map((r) => [r.time, r.c]));
   return { blockedAll, slots: SLOTS.map((t) => {
     const booked = counts.get(t) || 0;
     const blocked = blockedAll || blockedRows.includes(t);
@@ -223,10 +169,10 @@ function allow(ip, key, limit, windowMs) {
   return b.count <= limit;
 }
 
+const TOKEN_SECRET = process.env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
 function sign(payload) {
   return crypto.createHmac('sha256', TOKEN_SECRET).update(String(payload)).digest('hex');
 }
-const TOKEN_SECRET = process.env.TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
 function makeToken() {
   const exp = Date.now() + TOKEN_TTL;
   return `${exp}.${sign(exp)}`;
@@ -248,30 +194,30 @@ function auth(req, res, next) {
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, time: new Date().toISOString(), db: db.kind }));
 
-function listCategories() {
-  return db.prepare('SELECT name FROM categories ORDER BY sort, id').all().map((r) => r.name);
+async function listCategories() {
+  return (await db.all('SELECT name FROM categories ORDER BY sort, id')).map((r) => r.name);
 }
 
-app.get('/api/menu', (req, res) => {
+app.get('/api/menu', wrap(async (req, res) => {
   const category = clean(req.query.category, 60);
   const search = clean(req.query.search, 80).toLowerCase();
-  const rows = db.prepare('SELECT id, name, description, price, category, image, badge, available FROM menu_items WHERE available = 1 ORDER BY sort, id').all();
+  const rows = await db.all('SELECT id, name, description, price, category, image, badge, available FROM menu_items WHERE available = 1 ORDER BY sort, id');
   let items = rows;
-  if (category && categoryExists(category)) items = items.filter((i) => i.category === category);
+  if (category && await categoryExists(category)) items = items.filter((i) => i.category === category);
   if (search) items = items.filter((i) => (i.name + ' ' + i.description).toLowerCase().includes(search));
-  res.json({ ok: true, items, categories: listCategories() });
-});
+  res.json({ ok: true, items, categories: await listCategories() });
+}));
 
-app.get('/api/availability', (req, res) => {
+app.get('/api/availability', wrap(async (req, res) => {
   const date = clean(req.query.date, 10);
   if (!DATE_RE.test(date) || Number.isNaN(Date.parse(date + 'T00:00:00'))) return fail(res, 400, 'Санаи дуруст нависед.');
-  const state = slotState(date);
+  const state = await slotState(date);
   res.json({ ok: true, date, slots: state.slots });
-});
+}));
 
-app.post('/api/reservations', (req, res) => {
+app.post('/api/reservations', wrap(async (req, res) => {
   if (!allow(req.ip, 'reservation', 40, 10 * 60 * 1000)) return fail(res, 429, 'Хеле зиёд дархостҳо. Лутфан баъдтар кӯшиш кунед.');
   const name = clean(req.body.name, 80);
   const phone = clean(req.body.phone, 30);
@@ -287,21 +233,21 @@ app.post('/api/reservations', (req, res) => {
   if (date > localDate(90)) return fail(res, 400, 'Мизро то 90 рӯз пешакӣ ҷойгир кардан мумкин аст.');
   if (!SLOTS.includes(time)) return fail(res, 400, 'Вақти дуруст интихоб кунед.');
   if (!Number.isInteger(guests) || guests < 1 || guests > 20) return fail(res, 400, 'Шумораи меҳмонон аз 1 то 20 бошад.');
-  if (isSlotBlocked(date, time)) return fail(res, 409, 'Ин вақт баста аст. Лутфан вақти дигар интихоб кунед.');
+  if (await isSlotBlocked(date, time)) return fail(res, 409, 'Ин вақт баста аст. Лутфан вақти дигар интихоб кунед.');
 
-  const duplicate = db.prepare("SELECT id FROM reservations WHERE phone = ? AND date = ? AND time = ? AND status != 'cancelled'").get(phone, date, time);
+  const duplicate = await db.get("SELECT id FROM reservations WHERE phone = ? AND date = ? AND time = ? AND status != 'cancelled'", [phone, date, time]);
   if (duplicate) return fail(res, 409, 'Шумо барои ин сана ва вақт аллакай миз ҷойгир кардаед.');
 
-  const taken = db.prepare("SELECT COUNT(*) AS c FROM reservations WHERE date = ? AND time = ? AND status != 'cancelled'").get(date, time).c;
+  const taken = (await db.get("SELECT COUNT(*) AS c FROM reservations WHERE date = ? AND time = ? AND status != 'cancelled'", [date, time])).c;
   if (taken >= SLOT_CAPACITY) return fail(res, 409, 'Ин вақт барои ин сана пур шуд. Лутфан вақти дигар интихоб кунед.');
 
   const code = makeCode('RSV');
-  db.prepare('INSERT INTO reservations (code, name, phone, date, time, guests, notes) VALUES (?, ?, ?, ?, ?, ?, ?)').run(code, name, phone, date, time, guests, notes);
-  const row = db.prepare('SELECT id, code, name, phone, date, time, guests, notes, status, created_at FROM reservations WHERE code = ?').get(code);
+  await db.run('INSERT INTO reservations (code, name, phone, date, time, guests, notes) VALUES (?, ?, ?, ?, ?, ?, ?)', [code, name, phone, date, time, guests, notes]);
+  const row = await db.get('SELECT id, code, name, phone, date, time, guests, notes, status, created_at FROM reservations WHERE code = ?', [code]);
   res.status(201).json({ ok: true, code, reservation: row });
-});
+}));
 
-app.post('/api/orders', (req, res) => {
+app.post('/api/orders', wrap(async (req, res) => {
   if (!allow(req.ip, 'order', 30, 10 * 60 * 1000)) return fail(res, 429, 'Хеле зиёд дархостҳо. Лутфан баъдтар кӯшиш кунед.');
   const name = clean(req.body.name, 80);
   const phone = clean(req.body.phone, 30);
@@ -315,7 +261,6 @@ app.post('/api/orders', (req, res) => {
   if (type === 'delivery' && address.length < 5) return fail(res, 400, 'Барои расонидан суроғаро нависед.');
   if (rawItems.length === 0 || rawItems.length > 50) return fail(res, 400, 'Сабади фармоиш холӣ аст.');
 
-  const getItem = db.prepare('SELECT id, name, price, available FROM menu_items WHERE id = ?');
   const merged = new Map();
   for (const it of rawItems) {
     const id = intVal(it && it.id);
@@ -326,7 +271,7 @@ app.post('/api/orders', (req, res) => {
   const lines = [];
   let total = 0;
   for (const [id, qty] of merged) {
-    const item = getItem.get(id);
+    const item = await db.get('SELECT id, name, price, available FROM menu_items WHERE id = ?', [id]);
     if (!item || !item.available) return fail(res, 400, 'Яке аз таомҳо феълан дастрас нест. Сабадро навсозӣ кунед.');
     if (qty > 20) return fail(res, 400, 'Миқдори як таом аз 20 зиёд бошад, лутфан бо мо занг занед.');
     lines.push({ id: item.id, name: item.name, price: item.price, qty });
@@ -335,18 +280,18 @@ app.post('/api/orders', (req, res) => {
   if (total <= 0) return fail(res, 400, 'Маблағи фармоиш нодуруст аст.');
 
   const code = makeCode('ORD');
-  db.prepare('INSERT INTO orders (code, name, phone, type, address, notes, items, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(code, name, phone, type, type === 'delivery' ? address : '', notes, JSON.stringify(lines), total);
-  const row = db.prepare('SELECT id, code, total, status, created_at FROM orders WHERE code = ?').get(code);
+  await db.run('INSERT INTO orders (code, name, phone, type, address, notes, items, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [code, name, phone, type, type === 'delivery' ? address : '', notes, JSON.stringify(lines), total]);
+  const row = await db.get('SELECT id, code, total, status, created_at FROM orders WHERE code = ?', [code]);
   res.status(201).json({ ok: true, code, total, items: lines, order: row });
-});
+}));
 
-app.get('/api/reviews', (req, res) => {
-  const rows = db.prepare('SELECT id, name, rating, text, created_at FROM reviews WHERE approved = 1 ORDER BY id DESC LIMIT 30').all();
+app.get('/api/reviews', wrap(async (req, res) => {
+  const rows = await db.all('SELECT id, name, rating, text, created_at FROM reviews WHERE approved = 1 ORDER BY id DESC LIMIT 30');
   res.json({ ok: true, reviews: rows });
-});
+}));
 
-app.post('/api/reviews', (req, res) => {
+app.post('/api/reviews', wrap(async (req, res) => {
   if (!allow(req.ip, 'review', 20, 10 * 60 * 1000)) return fail(res, 429, 'Хеле зиёд дархостҳо. Лутфан баъдтар кӯшиш кунед.');
   const name = clean(req.body.name, 60);
   const rating = intVal(req.body.rating);
@@ -354,12 +299,12 @@ app.post('/api/reviews', (req, res) => {
   if (name.length < 2) return fail(res, 400, 'Лутфан номи худро нависед.');
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(res, 400, 'Баҳо аз 1 то 5 бошад.');
   if (text.length < 5) return fail(res, 400, 'Тақриз хеле кӯтоҳ аст.');
-  const info = db.prepare('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 1)').run(name, rating, text);
-  const row = db.prepare('SELECT id, name, rating, text, created_at FROM reviews WHERE id = ?').get(info.lastInsertRowid);
+  const id = await db.insert('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 1)', [name, rating, text]);
+  const row = await db.get('SELECT id, name, rating, text, created_at FROM reviews WHERE id = ?', [id]);
   res.status(201).json({ ok: true, review: row });
-});
+}));
 
-app.post('/api/contact', (req, res) => {
+app.post('/api/contact', wrap(async (req, res) => {
   if (!allow(req.ip, 'contact', 15, 10 * 60 * 1000)) return fail(res, 429, 'Хеле зиёд дархостҳо. Лутфан баъдтар кӯшиш кунед.');
   const name = clean(req.body.name, 80);
   const phone = clean(req.body.phone, 30);
@@ -367,9 +312,9 @@ app.post('/api/contact', (req, res) => {
   if (name.length < 2) return fail(res, 400, 'Лутфан номи худро нависед.');
   if (phone && !PHONE_RE.test(phone)) return fail(res, 400, 'Рақами телефон дуруст нест.');
   if (message.length < 5) return fail(res, 400, 'Паём хеле кӯтоҳ аст.');
-  db.prepare('INSERT INTO messages (name, phone, message) VALUES (?, ?, ?)').run(name, phone, message);
+  await db.run('INSERT INTO messages (name, phone, message) VALUES (?, ?, ?)', [name, phone, message]);
   res.status(201).json({ ok: true });
-});
+}));
 
 /* ------------------------------------------------------------------ */
 /* Admin API                                                           */
@@ -384,136 +329,130 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ ok: true, token: makeToken() });
 });
 
-app.get('/api/admin/stats', auth, (req, res) => {
-  const one = (sql) => db.prepare(sql).get();
+app.get('/api/admin/stats', auth, wrap(async (req, res) => {
+  const one = async (sql, params = []) => await db.get(sql, params);
   const today = localDate(0);
   res.json({
     ok: true,
     stats: {
-      reservationsTotal: one('SELECT COUNT(*) AS c FROM reservations').c,
-      reservationsPending: one("SELECT COUNT(*) AS c FROM reservations WHERE status = 'new'").c,
-      reservationsToday: db.prepare('SELECT COUNT(*) AS c FROM reservations WHERE date = ?').get(today).c,
-      ordersTotal: one('SELECT COUNT(*) AS c FROM orders').c,
-      ordersPending: one("SELECT COUNT(*) AS c FROM orders WHERE status IN ('new','preparing')").c,
-      revenue: one("SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE status != 'cancelled'").s,
-      reviewsTotal: one('SELECT COUNT(*) AS c FROM reviews').c,
-      reviewsAvg: Math.round((one('SELECT COALESCE(AVG(rating), 0) AS a FROM reviews').a) * 10) / 10,
-      messagesTotal: one('SELECT COUNT(*) AS c FROM messages').c,
-      menuTotal: one('SELECT COUNT(*) AS c FROM menu_items').c,
-      menuUnavailable: one('SELECT COUNT(*) AS c FROM menu_items WHERE available = 0').c,
+      reservationsTotal: (await one('SELECT COUNT(*) AS c FROM reservations')).c,
+      reservationsPending: (await one("SELECT COUNT(*) AS c FROM reservations WHERE status = 'new'")).c,
+      reservationsToday: (await one('SELECT COUNT(*) AS c FROM reservations WHERE date = ?', [today])).c,
+      ordersTotal: (await one('SELECT COUNT(*) AS c FROM orders')).c,
+      ordersPending: (await one("SELECT COUNT(*) AS c FROM orders WHERE status IN ('new','preparing')")).c,
+      revenue: (await one("SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE status != 'cancelled'")).s,
+      reviewsTotal: (await one('SELECT COUNT(*) AS c FROM reviews')).c,
+      reviewsAvg: Math.round((await one('SELECT COALESCE(AVG(rating), 0) AS a FROM reviews')).a * 10) / 10,
+      messagesTotal: (await one('SELECT COUNT(*) AS c FROM messages')).c,
+      menuTotal: (await one('SELECT COUNT(*) AS c FROM menu_items')).c,
+      menuUnavailable: (await one('SELECT COUNT(*) AS c FROM menu_items WHERE available = 0')).c,
     },
   });
-});
+}));
 
-app.get('/api/admin/reservations', auth, (req, res) => {
-  res.json({ ok: true, reservations: db.prepare('SELECT * FROM reservations ORDER BY id DESC LIMIT 300').all() });
-});
-app.patch('/api/admin/reservations/:id', auth, (req, res) => {
+app.get('/api/admin/reservations', auth, wrap(async (req, res) => {
+  res.json({ ok: true, reservations: await db.all('SELECT * FROM reservations ORDER BY id DESC LIMIT 300') });
+}));
+app.patch('/api/admin/reservations/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
   const status = String(req.body.status || '');
   if (!RES_STATUSES.includes(status)) return fail(res, 400, 'Ҳолати нодуруст.');
-  const info = db.prepare('UPDATE reservations SET status = ? WHERE id = ?').run(status, id);
+  const info = await db.run('UPDATE reservations SET status = ? WHERE id = ?', [status, id]);
   if (!info.changes) return fail(res, 404, 'Ҷойгиркунӣ ёфт нашуд.');
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/admin/orders', auth, (req, res) => {
-  const rows = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 300').all();
+app.get('/api/admin/orders', auth, wrap(async (req, res) => {
+  const rows = await db.all('SELECT * FROM orders ORDER BY id DESC LIMIT 300');
   res.json({ ok: true, orders: rows.map((o) => ({ ...o, items: JSON.parse(o.items) })) });
-});
-app.patch('/api/admin/orders/:id', auth, (req, res) => {
+}));
+app.patch('/api/admin/orders/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
   const status = String(req.body.status || '');
   if (!ORD_STATUSES.includes(status)) return fail(res, 400, 'Ҳолати нодуруст.');
-  const info = db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, id);
+  const info = await db.run('UPDATE orders SET status = ? WHERE id = ?', [status, id]);
   if (!info.changes) return fail(res, 404, 'Фармоиш ёфт нашуд.');
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/admin/menu', auth, (req, res) => {
-  res.json({ ok: true, items: db.prepare('SELECT * FROM menu_items ORDER BY sort, id').all(), categories: listCategories() });
-});
+app.get('/api/admin/menu', auth, wrap(async (req, res) => {
+  res.json({ ok: true, items: await db.all('SELECT * FROM menu_items ORDER BY sort, id'), categories: await listCategories() });
+}));
 
 /* ---------- Admin: categories ---------- */
-app.get('/api/admin/categories', auth, (req, res) => {
-  const rows = db.prepare("SELECT c.id, c.name, c.sort, (SELECT COUNT(*) FROM menu_items m WHERE m.category = c.name) AS count FROM categories c ORDER BY c.sort, c.id").all();
+app.get('/api/admin/categories', auth, wrap(async (req, res) => {
+  const rows = await db.all("SELECT c.id, c.name, c.sort, (SELECT COUNT(*) FROM menu_items m WHERE m.category = c.name) AS count FROM categories c ORDER BY c.sort, c.id");
   res.json({ ok: true, categories: rows });
-});
-app.post('/api/admin/categories', auth, (req, res) => {
+}));
+app.post('/api/admin/categories', auth, wrap(async (req, res) => {
   const name = clean(req.body.name, 40);
   if (name.length < 2) return fail(res, 400, 'Номи категорияро нависед.');
-  if (categoryNameTaken(name)) return fail(res, 409, 'Ин категория аллакай ҳаст.');
-  const sort = (db.prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM categories').get().m || 0) + 1;
-  const info = db.prepare('INSERT INTO categories (name, sort) VALUES (?, ?)').run(name, sort);
-  res.status(201).json({ ok: true, category: db.prepare('SELECT id, name, sort FROM categories WHERE id = ?').get(info.lastInsertRowid) });
-});
-app.patch('/api/admin/categories/:id', auth, (req, res) => {
+  if (await categoryNameTaken(name)) return fail(res, 409, 'Ин категория аллакай ҳаст.');
+  const sort = ((await db.get('SELECT COALESCE(MAX(sort), 0) AS m FROM categories')).m || 0) + 1;
+  const id = await db.insert('INSERT INTO categories (name, sort) VALUES (?, ?)', [name, sort]);
+  res.status(201).json({ ok: true, category: await db.get('SELECT id, name, sort FROM categories WHERE id = ?', [id]) });
+}));
+app.patch('/api/admin/categories/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
-  const row = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  const row = await db.get('SELECT * FROM categories WHERE id = ?', [id]);
   if (!row) return fail(res, 404, 'Категория ёфт нашуд.');
   const name = clean(req.body.name, 40);
   if (name.length < 2) return fail(res, 400, 'Номи категорияро нависед.');
-  if (categoryNameTaken(name, id)) return fail(res, 409, 'Ин категория аллакай ҳаст.');
+  if (await categoryNameTaken(name, id)) return fail(res, 409, 'Ин категория аллакай ҳаст.');
   if (name === row.name) return res.json({ ok: true, category: row });
-  db.exec('BEGIN');
-  try {
-    db.prepare('UPDATE categories SET name = ? WHERE id = ?').run(name, id);
-    db.prepare('UPDATE menu_items SET category = ? WHERE category = ?').run(name, row.name);
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    return fail(res, 500, 'Категорияро тағйир додан нашуд.');
-  }
-  res.json({ ok: true, category: db.prepare('SELECT id, name, sort FROM categories WHERE id = ?').get(id) });
-});
-app.delete('/api/admin/categories/:id', auth, (req, res) => {
+  await db.tx(async (q) => {
+    await q.run('UPDATE categories SET name = ? WHERE id = ?', [name, id]);
+    await q.run('UPDATE menu_items SET category = ? WHERE category = ?', [name, row.name]);
+  });
+  res.json({ ok: true, category: await db.get('SELECT id, name, sort FROM categories WHERE id = ?', [id]) });
+}));
+app.delete('/api/admin/categories/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
-  const row = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  const row = await db.get('SELECT * FROM categories WHERE id = ?', [id]);
   if (!row) return fail(res, 404, 'Категория ёфт нашуд.');
-  const total = db.prepare('SELECT COUNT(*) AS c FROM categories').get().c;
+  const total = (await db.get('SELECT COUNT(*) AS c FROM categories')).c;
   if (total <= 1) return fail(res, 409, 'Бояд ақалан як категория монад.');
-  const used = db.prepare('SELECT COUNT(*) AS c FROM menu_items WHERE category = ?').get(row.name).c;
+  const used = (await db.get('SELECT COUNT(*) AS c FROM menu_items WHERE category = ?', [row.name])).c;
   if (used > 0) return fail(res, 409, `Дар ин категория ${used} таом ҳаст. Аввал онҳоро ба категорияи дигар кӯчонед ё нест кунед.`);
-  db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+  await db.run('DELETE FROM categories WHERE id = ?', [id]);
   res.json({ ok: true });
-});
+}));
 
 /* ---------- Admin: time slots availability ---------- */
-app.get('/api/admin/slots', auth, (req, res) => {
+app.get('/api/admin/slots', auth, wrap(async (req, res) => {
   const date = clean(req.query.date, 10);
   if (!DATE_RE.test(date) || Number.isNaN(Date.parse(date + 'T00:00:00'))) return fail(res, 400, 'Санаи дуруст нависед.');
-  const state = slotState(date);
+  const state = await slotState(date);
   res.json({ ok: true, date, blockedAll: state.blockedAll, slots: state.slots });
-});
-app.post('/api/admin/slots/block', auth, (req, res) => {
+}));
+app.post('/api/admin/slots/block', auth, wrap(async (req, res) => {
   const date = clean(req.body.date, 10);
   const time = clean(req.body.time, 5) || 'all';
   const blocked = !!req.body.blocked;
   if (!DATE_RE.test(date) || Number.isNaN(Date.parse(date + 'T00:00:00'))) return fail(res, 400, 'Санаи дуруст нависед.');
   if (time !== 'all' && !SLOTS.includes(time)) return fail(res, 400, 'Вақти нодуруст.');
-  if (time === 'all') {
-    if (blocked) {
-      db.prepare('DELETE FROM blocked_slots WHERE date = ?').run(date);
-      db.prepare('INSERT INTO blocked_slots (date, time) VALUES (?, ?)').run(date, 'all');
+  await db.tx(async (q) => {
+    if (time === 'all') {
+      await q.run('DELETE FROM blocked_slots WHERE date = ?', [date]);
+      if (blocked) await q.run('INSERT INTO blocked_slots (date, time) VALUES (?, ?)', [date, 'all']);
+    } else if (blocked) {
+      const all = await q.get("SELECT id FROM blocked_slots WHERE date = ? AND time = 'all'", [date]);
+      if (!all) await q.run('INSERT INTO blocked_slots (date, time) VALUES (?, ?) ON CONFLICT DO NOTHING', [date, time]);
     } else {
-      db.prepare('DELETE FROM blocked_slots WHERE date = ?').run(date);
+      const all = await q.get("SELECT id FROM blocked_slots WHERE date = ? AND time = 'all'", [date]);
+      if (all) {
+        await q.run('DELETE FROM blocked_slots WHERE date = ?', [date]);
+        for (const t of SLOTS.filter((x) => x !== time)) {
+          await q.run('INSERT INTO blocked_slots (date, time) VALUES (?, ?) ON CONFLICT DO NOTHING', [date, t]);
+        }
+      } else {
+        await q.run('DELETE FROM blocked_slots WHERE date = ? AND time = ?', [date, time]);
+      }
     }
-  } else if (blocked) {
-    const all = db.prepare("SELECT id FROM blocked_slots WHERE date = ? AND time = 'all'").get(date);
-    if (!all) db.prepare('INSERT OR IGNORE INTO blocked_slots (date, time) VALUES (?, ?)').run(date, time);
-  } else {
-    const all = db.prepare("SELECT id FROM blocked_slots WHERE date = ? AND time = 'all'").get(date);
-    if (all) {
-      db.prepare('DELETE FROM blocked_slots WHERE date = ?').run(date);
-      const ins = db.prepare('INSERT OR IGNORE INTO blocked_slots (date, time) VALUES (?, ?)');
-      SLOTS.filter((t) => t !== time).forEach((t) => ins.run(date, t));
-    } else {
-      db.prepare('DELETE FROM blocked_slots WHERE date = ? AND time = ?').run(date, time);
-    }
-  }
-  res.json({ ok: true, date, ...slotState(date) });
-});
-app.post('/api/admin/menu', auth, (req, res) => {
+  });
+  res.json({ ok: true, date, ...(await slotState(date)) });
+}));
+app.post('/api/admin/menu', auth, wrap(async (req, res) => {
   const name = clean(req.body.name, 100);
   const description = clean(req.body.description, 400);
   const price = intVal(req.body.price);
@@ -522,16 +461,16 @@ app.post('/api/admin/menu', auth, (req, res) => {
   const badge = clean(req.body.badge, 30) || null;
   if (name.length < 2) return fail(res, 400, 'Номи таомро нависед.');
   if (!Number.isInteger(price) || price < 1 || price > 100000) return fail(res, 400, 'Нархро дуруст нависед.');
-  if (!categoryExists(category)) return fail(res, 400, 'Категорияи нодуруст.');
+  if (!(await categoryExists(category))) return fail(res, 400, 'Категорияи нодуруст.');
   if (image && !/^(\/images\/[\w.\-]+|https:\/\/[\w.\-/%~?=&]+)$/.test(image)) return fail(res, 400, 'Суроғаи расм нодуруст аст.');
-  const sort = (db.prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM menu_items').get().m || 0) + 1;
-  const info = db.prepare('INSERT INTO menu_items (name, description, price, category, image, badge, available, sort) VALUES (?, ?, ?, ?, ?, ?, 1, ?)')
-    .run(name, description, price, category, image || '/images/food.jpg', badge, sort);
-  res.status(201).json({ ok: true, item: db.prepare('SELECT * FROM menu_items WHERE id = ?').get(info.lastInsertRowid) });
-});
-app.patch('/api/admin/menu/:id', auth, (req, res) => {
+  const sort = ((await db.get('SELECT COALESCE(MAX(sort), 0) AS m FROM menu_items')).m || 0) + 1;
+  const id = await db.insert('INSERT INTO menu_items (name, description, price, category, image, badge, available, sort) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+    [name, description, price, category, image || '/images/food.jpg', badge, sort]);
+  res.status(201).json({ ok: true, item: await db.get('SELECT * FROM menu_items WHERE id = ?', [id]) });
+}));
+app.patch('/api/admin/menu/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
-  const row = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id);
+  const row = await db.get('SELECT * FROM menu_items WHERE id = ?', [id]);
   if (!row) return fail(res, 404, 'Таом ёфт нашуд.');
   const b = req.body || {};
   const name = b.name !== undefined ? clean(b.name, 100) : row.name;
@@ -543,42 +482,42 @@ app.patch('/api/admin/menu/:id', auth, (req, res) => {
   const available = b.available !== undefined ? (b.available ? 1 : 0) : row.available;
   if (name.length < 2) return fail(res, 400, 'Номи таомро нависед.');
   if (!Number.isInteger(price) || price < 1 || price > 100000) return fail(res, 400, 'Нархро дуруст нависед.');
-  if (!categoryExists(category)) return fail(res, 400, 'Категорияи нодуруст.');
+  if (!(await categoryExists(category))) return fail(res, 400, 'Категорияи нодуруст.');
   if (image && !/^(\/images\/[\w.\-]+|https:\/\/[\w.\-/%~?=&]+)$/.test(image)) return fail(res, 400, 'Суроғаи расм нодуруст аст.');
-  db.prepare('UPDATE menu_items SET name = ?, description = ?, price = ?, category = ?, image = ?, badge = ?, available = ? WHERE id = ?')
-    .run(name, description, price, category, image, badge, available, id);
-  res.json({ ok: true, item: db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id) });
-});
-app.delete('/api/admin/menu/:id', auth, (req, res) => {
-  const info = db.prepare('DELETE FROM menu_items WHERE id = ?').run(intVal(req.params.id));
+  await db.run('UPDATE menu_items SET name = ?, description = ?, price = ?, category = ?, image = ?, badge = ?, available = ? WHERE id = ?',
+    [name, description, price, category, image, badge, available, id]);
+  res.json({ ok: true, item: await db.get('SELECT * FROM menu_items WHERE id = ?', [id]) });
+}));
+app.delete('/api/admin/menu/:id', auth, wrap(async (req, res) => {
+  const info = await db.run('DELETE FROM menu_items WHERE id = ?', [intVal(req.params.id)]);
   if (!info.changes) return fail(res, 404, 'Таом ёфт нашуд.');
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/admin/reviews', auth, (req, res) => {
-  res.json({ ok: true, reviews: db.prepare('SELECT * FROM reviews ORDER BY id DESC LIMIT 200').all() });
-});
-app.patch('/api/admin/reviews/:id', auth, (req, res) => {
+app.get('/api/admin/reviews', auth, wrap(async (req, res) => {
+  res.json({ ok: true, reviews: await db.all('SELECT * FROM reviews ORDER BY id DESC LIMIT 200') });
+}));
+app.patch('/api/admin/reviews/:id', auth, wrap(async (req, res) => {
   const id = intVal(req.params.id);
   const approved = req.body.approved ? 1 : 0;
-  const info = db.prepare('UPDATE reviews SET approved = ? WHERE id = ?').run(approved, id);
+  const info = await db.run('UPDATE reviews SET approved = ? WHERE id = ?', [approved, id]);
   if (!info.changes) return fail(res, 404, 'Тақриз ёфт нашуд.');
   res.json({ ok: true });
-});
-app.delete('/api/admin/reviews/:id', auth, (req, res) => {
-  const info = db.prepare('DELETE FROM reviews WHERE id = ?').run(intVal(req.params.id));
+}));
+app.delete('/api/admin/reviews/:id', auth, wrap(async (req, res) => {
+  const info = await db.run('DELETE FROM reviews WHERE id = ?', [intVal(req.params.id)]);
   if (!info.changes) return fail(res, 404, 'Тақриз ёфт нашуд.');
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/admin/messages', auth, (req, res) => {
-  res.json({ ok: true, messages: db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT 200').all() });
-});
-app.delete('/api/admin/messages/:id', auth, (req, res) => {
-  const info = db.prepare('DELETE FROM messages WHERE id = ?').run(intVal(req.params.id));
+app.get('/api/admin/messages', auth, wrap(async (req, res) => {
+  res.json({ ok: true, messages: await db.all('SELECT * FROM messages ORDER BY id DESC LIMIT 200') });
+}));
+app.delete('/api/admin/messages/:id', auth, wrap(async (req, res) => {
+  const info = await db.run('DELETE FROM messages WHERE id = ?', [intVal(req.params.id)]);
   if (!info.changes) return fail(res, 404, 'Паём ёфт нашуд.');
   res.json({ ok: true });
-});
+}));
 
 /* ------------------------------------------------------------------ */
 /* Static files                                                        */
@@ -592,7 +531,27 @@ app.get('/admin', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'admin.html')
 
 app.use('/api', (req, res) => fail(res, 404, 'Дархост ёфт нашуд.'));
 
-app.listen(PORT, HOST, () => {
-  console.log(`Royal Restaurant server: http://${HOST}:${PORT}`);
-  console.log(`Admin panel: http://${HOST}:${PORT}/admin`);
+/* ------------------------------------------------------------------ */
+/* Start                                                               */
+/* ------------------------------------------------------------------ */
+
+async function main() {
+  await db.init();
+  await seedIfEmpty();
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`Royal Restaurant server: http://${HOST}:${PORT}`);
+    console.log(`Admin panel: http://${HOST}:${PORT}/admin`);
+    console.log(`Database: ${db.isPg ? 'PostgreSQL (DATABASE_URL)' : 'SQLite (' + DATA_DIR + ')'}`);
+  });
+  const shutdown = () => {
+    server.close(() => { db.close().finally(() => process.exit(0)); });
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+main().catch((err) => {
+  console.error('Server failed to start:', err && err.message ? err.message : err);
+  process.exit(1);
 });
