@@ -9,7 +9,10 @@ loadEnvFile(path.join(__dirname, '.env'));
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'royal2026';
+/* No built-in default password: if ADMIN_PASSWORD is not set, a random one is
+ * generated on every start and printed once in the server log. */
+const ADMIN_PASSWORD_SET = !!process.env.ADMIN_PASSWORD;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || crypto.randomBytes(9).toString('base64url');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DATABASE_URL = process.env.DATABASE_URL || '';
 const TOKEN_TTL = 12 * 60 * 60 * 1000;
@@ -155,6 +158,14 @@ async function slotState(date) {
   }) };
 }
 
+/* Runs reservation checks and inserts strictly one after another (single server process). */
+let reservationQueue = Promise.resolve();
+function serializeReservations(fn) {
+  const run = reservationQueue.then(fn, fn);
+  reservationQueue = run.catch(() => {});
+  return run;
+}
+
 const buckets = new Map();
 function allow(ip, key, limit, windowMs) {
   const k = `${ip}:${key}`;
@@ -233,16 +244,18 @@ app.post('/api/reservations', wrap(async (req, res) => {
   if (date > localDate(90)) return fail(res, 400, 'Мизро то 90 рӯз пешакӣ ҷойгир кардан мумкин аст.');
   if (!SLOTS.includes(time)) return fail(res, 400, 'Вақти дуруст интихоб кунед.');
   if (!Number.isInteger(guests) || guests < 1 || guests > 20) return fail(res, 400, 'Шумораи меҳмонон аз 1 то 20 бошад.');
-  if (await isSlotBlocked(date, time)) return fail(res, 409, 'Ин вақт баста аст. Лутфан вақти дигар интихоб кунед.');
-
-  const duplicate = await db.get("SELECT id FROM reservations WHERE phone = ? AND date = ? AND time = ? AND status != 'cancelled'", [phone, date, time]);
-  if (duplicate) return fail(res, 409, 'Шумо барои ин сана ва вақт аллакай миз ҷойгир кардаед.');
-
-  const taken = (await db.get("SELECT COUNT(*) AS c FROM reservations WHERE date = ? AND time = ? AND status != 'cancelled'", [date, time])).c;
-  if (taken >= SLOT_CAPACITY) return fail(res, 409, 'Ин вақт барои ин сана пур шуд. Лутфан вақти дигар интихоб кунед.');
-
+  // Check-then-insert runs one request at a time, so parallel bookings cannot overfill a slot.
   const code = makeCode('RSV');
-  await db.run('INSERT INTO reservations (code, name, phone, date, time, guests, notes) VALUES (?, ?, ?, ?, ?, ?, ?)', [code, name, phone, date, time, guests, notes]);
+  const rejected = await serializeReservations(async () => {
+    if (await isSlotBlocked(date, time)) return 'Ин вақт баста аст. Лутфан вақти дигар интихоб кунед.';
+    const duplicate = await db.get("SELECT id FROM reservations WHERE phone = ? AND date = ? AND time = ? AND status != 'cancelled'", [phone, date, time]);
+    if (duplicate) return 'Шумо барои ин сана ва вақт аллакай миз ҷойгир кардаед.';
+    const taken = (await db.get("SELECT COUNT(*) AS c FROM reservations WHERE date = ? AND time = ? AND status != 'cancelled'", [date, time])).c;
+    if (taken >= SLOT_CAPACITY) return 'Ин вақт барои ин сана пур шуд. Лутфан вақти дигар интихоб кунед.';
+    await db.run('INSERT INTO reservations (code, name, phone, date, time, guests, notes) VALUES (?, ?, ?, ?, ?, ?, ?)', [code, name, phone, date, time, guests, notes]);
+    return null;
+  });
+  if (rejected) return fail(res, 409, rejected);
   const row = await db.get('SELECT id, code, name, phone, date, time, guests, notes, status, created_at FROM reservations WHERE code = ?', [code]);
   res.status(201).json({ ok: true, code, reservation: row });
 }));
@@ -299,9 +312,10 @@ app.post('/api/reviews', wrap(async (req, res) => {
   if (name.length < 2) return fail(res, 400, 'Лутфан номи худро нависед.');
   if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(res, 400, 'Баҳо аз 1 то 5 бошад.');
   if (text.length < 5) return fail(res, 400, 'Тақриз хеле кӯтоҳ аст.');
-  const id = await db.insert('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 1)', [name, rating, text]);
+  // New reviews wait for admin approval in /admin before they appear on the site.
+  const id = await db.insert('INSERT INTO reviews (name, rating, text, approved) VALUES (?, ?, ?, 0)', [name, rating, text]);
   const row = await db.get('SELECT id, name, rating, text, created_at FROM reviews WHERE id = ?', [id]);
-  res.status(201).json({ ok: true, review: row });
+  res.status(201).json({ ok: true, pending: true, review: row });
 }));
 
 app.post('/api/contact', wrap(async (req, res) => {
@@ -342,6 +356,7 @@ app.get('/api/admin/stats', auth, wrap(async (req, res) => {
       ordersPending: (await one("SELECT COUNT(*) AS c FROM orders WHERE status IN ('new','preparing')")).c,
       revenue: (await one("SELECT COALESCE(SUM(total), 0) AS s FROM orders WHERE status != 'cancelled'")).s,
       reviewsTotal: (await one('SELECT COUNT(*) AS c FROM reviews')).c,
+      reviewsPending: (await one('SELECT COUNT(*) AS c FROM reviews WHERE approved = 0')).c,
       reviewsAvg: Math.round((await one('SELECT COALESCE(AVG(rating), 0) AS a FROM reviews')).a * 10) / 10,
       messagesTotal: (await one('SELECT COUNT(*) AS c FROM messages')).c,
       menuTotal: (await one('SELECT COUNT(*) AS c FROM menu_items')).c,
@@ -542,6 +557,12 @@ async function main() {
     console.log(`Royal Restaurant server: http://${HOST}:${PORT}`);
     console.log(`Admin panel: http://${HOST}:${PORT}/admin`);
     console.log(`Database: ${db.isPg ? 'PostgreSQL (DATABASE_URL)' : 'SQLite (' + DATA_DIR + ')'}`);
+    if (!ADMIN_PASSWORD_SET) {
+      console.log(`ADMIN_PASSWORD гузошта нашудааст. Рамзи муваққатии панели идора: ${ADMIN_PASSWORD}`);
+      console.log('Ин рамз ҳар бор ҳангоми бозоғозӣ иваз мешавад — ADMIN_PASSWORD-и худро дар .env ё дар хостинг гузоред.');
+    } else if (ADMIN_PASSWORD === 'royal2026' || ADMIN_PASSWORD.length < 8) {
+      console.log('Огоҳӣ: ADMIN_PASSWORD хеле сода аст (ё рамзи намунавӣ аст). Рамзи дарозтар ва махфӣ гузоред.');
+    }
   });
   const shutdown = () => {
     server.close(() => { db.close().finally(() => process.exit(0)); });

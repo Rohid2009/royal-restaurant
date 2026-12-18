@@ -651,14 +651,13 @@
       rating = 5;
       paintRating();
       closeReviewModal();
-      toast('Ташаккур! Тақризи шумо нашр шуд');
-      loadReviews();
+      toast('Ташаккур! Тақризи шумо пас аз санҷиш нашр мешавад');
     } catch (err) {
       reviewError.textContent = err.message;
       reviewError.hidden = false;
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Тақризро нашр кунед';
+      btn.textContent = 'Тақризро фиристед';
     }
   });
   paintRating();

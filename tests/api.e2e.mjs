@@ -327,8 +327,14 @@ async function main() {
   r = await req('POST', '/api/reviews', { name: 'Меҳмони тестӣ', rating: 5, text: 'Хеле хуб буд, ташаккур!' });
   statusIs('create review', r, 201);
   const reviewId = r.data.review.id;
+  check('new review marked pending', r.data.pending === true);
   r = await req('GET', '/api/reviews');
-  check('new review visible publicly', r.data.reviews.some((x) => x.id === reviewId));
+  check('new review hidden until approved', !r.data.reviews.some((x) => x.id === reviewId));
+  r = await req('GET', '/api/admin/stats', undefined, token);
+  check('stats count pending reviews', r.data.stats.reviewsPending >= 1, String(r.data.stats.reviewsPending));
+  statusIs('approve review', await req('PATCH', `/api/admin/reviews/${reviewId}`, { approved: true }, token), 200);
+  r = await req('GET', '/api/reviews');
+  check('approved review visible publicly', r.data.reviews.some((x) => x.id === reviewId));
   statusIs('hide review', await req('PATCH', `/api/admin/reviews/${reviewId}`, { approved: false }, token), 200);
   r = await req('GET', '/api/reviews');
   check('hidden review not public', !r.data.reviews.some((x) => x.id === reviewId));
@@ -399,6 +405,14 @@ async function main() {
   // Cleanup the persistent test category + dish to keep DB usable
   statusIs('cleanup persistent dish', await req('DELETE', `/api/admin/menu/${persistDish.id}`, undefined, token2), 200);
   statusIs('cleanup persistent category', await req('DELETE', `/api/admin/categories/${persistCat.id}`, undefined, token2), 200);
+
+  console.log('11) Parallel reservations cannot overfill a slot');
+  const burst = await Promise.all(Array.from({ length: 12 }, (_, i) => resv(`Параллел ${i}`, `+992 90 400 00 ${String(i).padStart(2, '0')}`, day3, '21:00', 2)));
+  const accepted = burst.filter((x) => x.status === 201).length;
+  const full = burst.filter((x) => x.status === 409).length;
+  check('exactly 8 of 12 parallel bookings accepted', accepted === 8 && full === 4, `accepted=${accepted} full=${full}`);
+  r = await req('GET', `/api/availability?date=${day3}`);
+  check('slot shows 8 booked after burst', r.data.slots.find((s) => s.time === '21:00').booked === 8);
 
   check('no server stderr output', serverErr.trim() === '', serverErr.slice(0, 300));
   await stopServer();

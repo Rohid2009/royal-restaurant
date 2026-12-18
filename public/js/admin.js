@@ -142,7 +142,7 @@
       ['Ҷойгиркуниҳо', stats.reservationsTotal, `${stats.reservationsPending} нав · ${stats.reservationsToday} имрӯз`],
       ['Фармоишҳо', stats.ordersTotal, `${stats.ordersPending} дар кор`],
       ['Даромад', fmt(stats.revenue), 'аз фармоишҳои фаъол'],
-      ['Тақризҳо', stats.reviewsTotal, `баҳои миёна: ${stats.reviewsAvg} аз 5`],
+      ['Тақризҳо', stats.reviewsTotal, stats.reviewsPending ? `${stats.reviewsPending} интизори тасдиқ · баҳо: ${stats.reviewsAvg}` : `баҳои миёна: ${stats.reviewsAvg} аз 5`],
       ['Паёмҳо', stats.messagesTotal, 'паёмҳои воридшуда'],
       ['Меню', stats.menuTotal, `${stats.menuUnavailable} ғайрифаъол`],
     ];
